@@ -442,18 +442,22 @@ def build_ui():
                                      label="Strength % (lower = blend some original back in)")
             with gr.Column():
                 gr.Markdown("### Step 2 · Extra cleanup (optional, no AI)")
-                with gr.Row():
-                    do_breath = gr.Checkbox(value=False, label="Reduce breaths", scale=1)
-                    breath_db = gr.Slider(0, 40, value=20, step=1, scale=2,
-                                          label="Breath reduction dB (40 = remove)")
-                with gr.Row():
-                    do_declick = gr.Checkbox(value=False, label="Remove mouth clicks", scale=1)
-                    click_sens = gr.Slider(0, 100, value=50, step=1, scale=2,
-                                           label="Click sensitivity (higher = catch more)")
-                with gr.Row():
-                    do_deess = gr.Checkbox(value=False, label="De-ess (soften S / SH)", scale=1)
-                    deess_amt = gr.Slider(0, 100, value=50, step=1, scale=2,
-                                          label="De-ess amount (50 = up to 9 dB)")
+                with gr.Group():  # one panel instead of three separate cards
+                    with gr.Row(equal_height=True):
+                        do_breath = gr.Checkbox(value=False, label="Reduce breaths",
+                                                container=False, scale=1, min_width=160)
+                        breath_db = gr.Slider(0, 40, value=20, step=1, scale=3,
+                                              label="Breath reduction dB (40 = remove)")
+                    with gr.Row(equal_height=True):
+                        do_declick = gr.Checkbox(value=False, label="Remove mouth clicks",
+                                                 container=False, scale=1, min_width=160)
+                        click_sens = gr.Slider(0, 100, value=50, step=1, scale=3,
+                                               label="Click sensitivity (higher = catch more)")
+                    with gr.Row(equal_height=True):
+                        do_deess = gr.Checkbox(value=False, label="De-ess (soften S / SH)",
+                                               container=False, scale=1, min_width=160)
+                        deess_amt = gr.Slider(0, 100, value=50, step=1, scale=3,
+                                              label="De-ess amount (50 = up to 9 dB)")
         fx_opts = [do_declick, click_sens, do_deess, deess_amt, do_breath, breath_db]
         opts = [model, strength, normalize, fmt] + fx_opts
 
