@@ -290,11 +290,34 @@ def normalize_peak(y: np.ndarray, peak_db: float = -1.0) -> np.ndarray:
     return y * (target / peak)
 
 
-def save(y: np.ndarray, stem: str, suffix: str, fmt: str) -> str:
+def input_channels(path) -> int:
+    """Channels of the original file: 1 = mono, 2 = stereo (more is saved as
+    stereo). Results are saved with the same count, because a mono file in a
+    stereo project often plays on the LEFT side only."""
+    try:
+        return min(2, max(1, sf.info(path).channels))
+    except Exception:
+        pass
+    probe = shutil.which("ffprobe")
+    if probe:
+        try:
+            r = subprocess.run([probe, "-v", "error", "-select_streams", "a:0",
+                                "-show_entries", "stream=channels", "-of", "csv=p=0", path],
+                               capture_output=True, text=True, timeout=20)
+            return min(2, max(1, int(r.stdout.strip().splitlines()[0])))
+        except Exception:
+            pass
+    return 2  # unknown (e.g. video without ffprobe): stereo is the safe choice
+
+
+def save(y: np.ndarray, stem: str, suffix: str, fmt: str, channels: int = 1) -> str:
     ext = "flac" if fmt == "FLAC" else "wav"
     path = OUT_DIR / f"{stem}_{suffix}.{ext}"
     subtype = "PCM_24" if ext == "flac" else "PCM_16"
-    sf.write(str(path), np.clip(y, -1, 1), SR, subtype=subtype)
+    y = np.clip(y, -1, 1)
+    if channels == 2:  # same voice in both ears
+        y = np.stack([y, y], axis=1)
+    sf.write(str(path), y, SR, subtype=subtype)
     return str(path)
 
 
@@ -328,10 +351,11 @@ def cleanup_step(y, do_declick=False, click_sens=50, do_deess=False, deess_amt=5
     return out.astype(np.float32), n_breaths, n_clicks
 
 
-def _finish(out, removed, stem, suffix, removed_suffix, normalize, fmt):
+def _finish(out, removed, stem, suffix, removed_suffix, normalize, fmt, channels=1):
     if normalize:
         out = normalize_peak(out)
-    return save(out, stem, suffix, fmt), save(removed, stem, removed_suffix, fmt)
+    return (save(out, stem, suffix, fmt, channels),
+            save(removed, stem, removed_suffix, fmt, channels))
 
 
 def _stem(path):
@@ -363,7 +387,8 @@ def process_one(path, model_name, strength, normalize, fmt,
                                             deess_amt, do_breath, breath_db)
     process_one.last_clicks = n_clicks
     process_one.last_breaths = n_breaths
-    clean, removed = _finish(out, y - out, _stem(path), "clean", "removed", normalize, fmt)
+    clean, removed = _finish(out, y - out, _stem(path), "clean", "removed", normalize, fmt,
+                             input_channels(path))
     return clean, removed, len(y) / SR
 
 
@@ -420,7 +445,8 @@ def ui_denoise(path, model_name, strength, normalize, fmt, progress=gr.Progress(
     _note_speed(model_name, len(y) / SR, time.time() - t1)
     progress(0.95, desc="Saving...")
     stem = _stem(path)
-    den, rem = _finish(out, y - out, stem, "denoised", "denoised_removed", normalize, fmt)
+    den, rem = _finish(out, y - out, stem, "denoised", "denoised_removed", normalize, fmt,
+                       input_channels(path))
     # keep the un-normalised result for step 2
     raw = OUT_DIR / ".work" / f"{stem}_step1.npy"
     raw.parent.mkdir(exist_ok=True)
@@ -452,7 +478,8 @@ def ui_cleanup(path, state, normalize, fmt, do_declick, click_sens, do_deess, de
         stem, source = _stem(path), "the original (step 1 not run)"
     out, n_breaths, n_clicks = cleanup_step(y, do_declick, click_sens, do_deess,
                                             deess_amt, do_breath, breath_db)
-    clean, rem = _finish(out, y - out, stem, "clean", "cleanup_removed", normalize, fmt)
+    clean, rem = _finish(out, y - out, stem, "clean", "cleanup_removed", normalize, fmt,
+                         input_channels(path))
     msg = (f"Step 2 done on {source} in {time.time() - t0:.1f}s: "
            f"{_cleanup_report(do_breath, n_breaths, do_declick, n_clicks, do_deess)}.\n"
            f"Saved to: {clean}")
