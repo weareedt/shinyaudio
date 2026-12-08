@@ -97,6 +97,8 @@ Step 2, in this order: breaths -> de-click -> de-ess (then normalize, if on).
   voice itself are left alone. The status line shows how many
   were removed. Raise sensitivity if some remain; lower it if "t"/"k" sounds get dull.
   100-150 is an extra range for heavy mouth noise (about 1.5x the clicks found at 100).
+  Also catches clicks on top of speech (a click doesn't repeat with the voice's pitch) and
+  turns loud, sharp clicks in pauses down in full; "t"/"k"/"p" sounds are kept.
 - **De-ess**: turns down 4.5-10 kHz only while an "s"/"sh" dominates. 50 = up to 9 dB.
   Go higher for harsh mics; if the voice starts to lisp, go lower.
 
