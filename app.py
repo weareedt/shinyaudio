@@ -111,7 +111,33 @@ def device_info() -> str:
         return f"torch not available: {e}"
 
 
+def free_gpu_memory():
+    """Give PyTorch's reserved-but-unused GPU memory back to the system."""
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        elif getattr(torch, "mps", None) and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+def _keep_only(key):
+    """Keep one model loaded: unload every other one before `key` is used.
+    Switching back to an unloaded model reloads it from disk (a few seconds)."""
+    others = [k for k in _cache if k != key]
+    for k in others:
+        del _cache[k]
+    if others:
+        free_gpu_memory()
+
+
 def _get_clearvoice(model_name):
+    _keep_only(model_name)
     if model_name not in _cache:
         from clearvoice import ClearVoice
         cv_name, _ = CLEARVOICE[model_name]
@@ -121,6 +147,7 @@ def _get_clearvoice(model_name):
 
 def _get_inworld(realtime=False):
     key = MODEL_INWORLD_RT if realtime else MODEL_INWORLD
+    _keep_only(key)
     if key not in _cache:
         from inworld import voice_isolation
         if realtime:
@@ -156,6 +183,7 @@ def _df_shim():
 
 
 def _get_df3():
+    _keep_only(MODEL_DF3)
     if MODEL_DF3 not in _cache:
         _df_shim()
         from df.enhance import init_df
@@ -203,10 +231,26 @@ def _match_len(y: np.ndarray, n: int) -> np.ndarray:
 
 
 def run_model(model_name: str, y: np.ndarray) -> np.ndarray:
-    """Return the isolated voice (48 kHz mono, same length as input)."""
+    """Return the isolated voice (48 kHz mono, same length as input).
+    Runs without gradient tracking and hands the job's working memory back to
+    the system afterwards, so an idle app only holds the one loaded model."""
     if model_name == MODEL_NONE:
+        _keep_only(MODEL_NONE)          # no AI needed: unload any model
         return y.copy()
+    try:
+        import torch
+        no_grad = torch.no_grad()
+    except Exception:
+        import contextlib
+        no_grad = contextlib.nullcontext()
+    try:
+        with no_grad:
+            return _run_model(model_name, y)
+    finally:
+        free_gpu_memory()
 
+
+def _run_model(model_name: str, y: np.ndarray) -> np.ndarray:
     if model_name in (MODEL_INWORLD, MODEL_INWORLD_RT):
         iso = _get_inworld(realtime=(model_name == MODEL_INWORLD_RT))
         voice = iso.isolate(y, SR)  # chunks long audio internally
@@ -323,14 +367,58 @@ def process_one(path, model_name, strength, normalize, fmt,
     return clean, removed, len(y) / SR
 
 
+# ---- Progress messages ---------------------------------------------------
+_speed = {}  # model -> seconds of processing per second of audio (this session)
+
+
+def model_label(model_name):
+    return model_name.split(" (")[0].split(" - ")[0]
+
+
+def load_model(model_name):
+    """Load a model (and unload the others) without running it."""
+    if model_name in (MODEL_INWORLD, MODEL_INWORLD_RT):
+        _get_inworld(realtime=(model_name == MODEL_INWORLD_RT))
+    elif model_name == MODEL_DF3:
+        _get_df3()
+    elif model_name in CLEARVOICE:
+        _get_clearvoice(model_name)
+    else:
+        _keep_only(MODEL_NONE)
+
+
+def _prepare_model(model_name, seconds, progress, at=0.05, prefix=""):
+    """Load the model if needed, with honest messages: 'Loading' only when it
+    is not in memory yet ('downloads' only the very first time), then
+    'Running ... about Ns' once this model's speed is known."""
+    if model_name == MODEL_NONE:
+        return
+    name = model_label(model_name)
+    if model_name not in _cache:
+        progress(at, desc=f"{prefix}Loading {name} (downloads only on its very first use)...")
+        load_model(model_name)
+    est = _speed.get(model_name)
+    eta = f", about {est * seconds:.0f}s" if est else ""
+    progress(at + 0.05, desc=f"{prefix}Running {name} on {seconds:.0f}s of audio{eta}...")
+
+
+def _note_speed(model_name, seconds, took):
+    if model_name != MODEL_NONE and seconds > 1:
+        _speed[model_name] = took / seconds
+
+
 # ---- Single file, step 1 -------------------------------------------------
 def ui_denoise(path, model_name, strength, normalize, fmt, progress=gr.Progress()):
     if not path:
         raise gr.Error("Upload or record some audio first.")
-    progress(0.1, desc=f"Running {model_name.split(' - ')[0]} (first use downloads weights)...")
     t0 = time.time()
+    progress(0.02, desc="Reading audio...")
     y = load_audio_48k_mono(path)
+    _prepare_model(model_name, len(y) / SR, progress)
+    t1 = time.time()
     out = denoise_step(y, model_name, strength)
+    _note_speed(model_name, len(y) / SR, time.time() - t1)
+    progress(0.95, desc="Saving...")
     stem = _stem(path)
     den, rem = _finish(out, y - out, stem, "denoised", "denoised_removed", normalize, fmt)
     # keep the un-normalised result for step 2
@@ -382,8 +470,11 @@ def denoise_single(path, model_name, strength, normalize, fmt,
                    do_breath, breath_db, progress=gr.Progress()):
     if not path:
         raise gr.Error("Upload or record some audio first.")
-    progress(0.1, desc=f"Running {model_name.split(' - ')[0]} (first use downloads weights)...")
     t0 = time.time()
+    if model_name != MODEL_NONE and model_name not in _cache:
+        progress(0.05, desc=f"Loading {model_label(model_name)} (downloads only on its very first use)...")
+        load_model(model_name)
+    progress(0.1, desc=f"Running {model_label(model_name)}...")
     clean, removed, dur = process_one(path, model_name, strength, normalize, fmt,
                                       do_declick, click_sens, do_deess, deess_amt,
                                       do_breath, breath_db)
@@ -401,9 +492,12 @@ def denoise_batch(files, model_name, strength, normalize, fmt,
     if not files:
         raise gr.Error("Add some files first.")
     outs, log = [], []
+    if model_name != MODEL_NONE and model_name not in _cache:
+        progress(0, desc=f"Loading {model_label(model_name)} (downloads only on its very first use)...")
+        load_model(model_name)
     for i, f in enumerate(files):
         p = f if isinstance(f, str) else f.name
-        progress(i / len(files), desc=f"{i + 1}/{len(files)}: {Path(p).name}")
+        progress(i / len(files), desc=f"{i + 1}/{len(files)}: {Path(p).name} ({model_label(model_name)})")
         try:
             clean, _, dur = process_one(p, model_name, strength, normalize, fmt,
                                         do_declick, click_sens, do_deess, deess_amt,
