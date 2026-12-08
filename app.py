@@ -126,10 +126,14 @@ def free_gpu_memory():
         pass
 
 
+SR_KEY = "MossFormer2_SR_48K"   # "Restore highs" (speech super-resolution)
+_pinned = set()  # models the current job needs together (denoise + restore highs)
+
+
 def _keep_only(key):
     """Keep one model loaded: unload every other one before `key` is used.
     Switching back to an unloaded model reloads it from disk (a few seconds)."""
-    others = [k for k in _cache if k != key]
+    others = [k for k in _cache if k != key and k not in _pinned]
     for k in others:
         del _cache[k]
     if others:
@@ -143,6 +147,38 @@ def _get_clearvoice(model_name):
         cv_name, _ = CLEARVOICE[model_name]
         _cache[model_name] = ClearVoice(task="speech_enhancement", model_names=[cv_name])
     return _cache[model_name]
+
+
+def _get_sr():
+    _keep_only(SR_KEY)
+    if SR_KEY not in _cache:
+        from clearvoice import ClearVoice
+        _cache[SR_KEY] = ClearVoice(task="speech_super_resolution", model_names=[SR_KEY])
+    return _cache[SR_KEY]
+
+
+def restore_highs(y: np.ndarray) -> np.ndarray:
+    """Rebuild the top end (above ~8 kHz) of dull speech with ClearVoice
+    MossFormer2_SR_48K. ClearVoice keeps the original's own band and only adds
+    the missing highs on top, so the voice itself is not changed."""
+    try:
+        import torch
+        no_grad = torch.no_grad()
+    except Exception:
+        import contextlib
+        no_grad = contextlib.nullcontext()
+    try:
+        with no_grad:
+            cv = _get_sr()
+            with tempfile.TemporaryDirectory() as td:
+                tmp = os.path.join(td, "input.wav")
+                sf.write(tmp, y, SR, subtype="FLOAT")
+                out = cv(input_path=tmp, online_write=False)
+            if isinstance(out, dict):
+                out = next(iter(out.values()))
+            return _match_len(out, len(y))
+    finally:
+        free_gpu_memory()
 
 
 def _get_inworld(realtime=False):
@@ -331,8 +367,14 @@ def save(y: np.ndarray, stem: str, suffix: str, fmt: str, channels: int = 1) -> 
 # normalising is applied to the saved result only; the next step always works
 # on the un-normalised audio, so "removed" stays exact.
 
-def denoise_step(y, model_name, strength):
+def denoise_step(y, model_name, strength, restore=False):
+    # with "Restore highs" both models stay loaded for the job (batch: no reloads)
+    _pinned.clear()
+    if restore:
+        _pinned.update({model_name, SR_KEY})
     voice = run_model(model_name, y)
+    if restore:
+        voice = restore_highs(voice)
     s = strength / 100.0
     # strength = how much of the original is replaced by the clean voice
     return (s * voice + (1 - s) * y).astype(np.float32)
@@ -379,10 +421,10 @@ def _cleanup_report(do_breath, n_breaths, do_declick, n_clicks, do_deess):
 
 def process_one(path, model_name, strength, normalize, fmt,
                 do_declick=False, click_sens=50, do_deess=False, deess_amt=50,
-                do_breath=False, breath_db=20):
+                do_breath=False, breath_db=20, restore=False):
     """Both steps in one go (Batch tab and the /denoise_single API)."""
     y = load_audio_48k_mono(path)
-    out = denoise_step(y, model_name, strength)
+    out = denoise_step(y, model_name, strength, restore)
     out, n_breaths, n_clicks = cleanup_step(out, do_declick, click_sens, do_deess,
                                             deess_amt, do_breath, breath_db)
     process_one.last_clicks = n_clicks
@@ -433,7 +475,8 @@ def _note_speed(model_name, seconds, took):
 
 
 # ---- Single file, step 1 -------------------------------------------------
-def ui_denoise(path, model_name, strength, normalize, fmt, progress=gr.Progress()):
+def ui_denoise(path, model_name, strength, normalize, fmt, restore=False,
+               progress=gr.Progress()):
     if not path:
         raise gr.Error("Upload or record some audio first.")
     t0 = time.time()
@@ -441,8 +484,12 @@ def ui_denoise(path, model_name, strength, normalize, fmt, progress=gr.Progress(
     y = load_audio_48k_mono(path)
     _prepare_model(model_name, len(y) / SR, progress)
     t1 = time.time()
-    out = denoise_step(y, model_name, strength)
-    _note_speed(model_name, len(y) / SR, time.time() - t1)
+    if restore:
+        progress(0.1, desc="Denoising, then restoring highs (the restore model "
+                           "downloads on its very first use)...")
+    out = denoise_step(y, model_name, strength, restore)
+    if not restore:
+        _note_speed(model_name, len(y) / SR, time.time() - t1)
     progress(0.95, desc="Saving...")
     stem = _stem(path)
     den, rem = _finish(out, y - out, stem, "denoised", "denoised_removed", normalize, fmt,
@@ -494,7 +541,7 @@ def ui_new_input(_):
 # ---- API: both steps in one call (kept for scripts) ----------------------
 def denoise_single(path, model_name, strength, normalize, fmt,
                    do_declick, click_sens, do_deess, deess_amt,
-                   do_breath, breath_db, progress=gr.Progress()):
+                   do_breath, breath_db, restore=False, progress=gr.Progress()):
     if not path:
         raise gr.Error("Upload or record some audio first.")
     t0 = time.time()
@@ -504,7 +551,7 @@ def denoise_single(path, model_name, strength, normalize, fmt,
     progress(0.1, desc=f"Running {model_label(model_name)}...")
     clean, removed, dur = process_one(path, model_name, strength, normalize, fmt,
                                       do_declick, click_sens, do_deess, deess_amt,
-                                      do_breath, breath_db)
+                                      do_breath, breath_db, restore)
     took = time.time() - t0
     msg = (f"Done: {dur:.1f}s of audio in {took:.1f}s ({device_info()}).\n"
            + (f"Breaths reduced: {process_one.last_breaths}\n" if do_breath else "")
@@ -515,7 +562,7 @@ def denoise_single(path, model_name, strength, normalize, fmt,
 
 def denoise_batch(files, model_name, strength, normalize, fmt,
                   do_declick, click_sens, do_deess, deess_amt,
-                  do_breath, breath_db, progress=gr.Progress()):
+                  do_breath, breath_db, restore=False, progress=gr.Progress()):
     if not files:
         raise gr.Error("Add some files first.")
     outs, log = [], []
@@ -528,7 +575,7 @@ def denoise_batch(files, model_name, strength, normalize, fmt,
         try:
             clean, _, dur = process_one(p, model_name, strength, normalize, fmt,
                                         do_declick, click_sens, do_deess, deess_amt,
-                                        do_breath, breath_db)
+                                        do_breath, breath_db, restore)
             outs.append(clean)
             log.append(f"OK    {Path(p).name} ({dur:.1f}s)")
         except Exception as e:
@@ -561,6 +608,9 @@ def build_ui():
                                     info="16k models cut everything above 8 kHz (sounds duller) but can be stronger on heavy noise")
                 strength = gr.Slider(0, 100, value=100, step=1,
                                      label="Strength % (lower = blend some original back in)")
+                restore = gr.Checkbox(value=False, label="Restore highs (AI)",
+                                      info="Rebuilds the crisp top end (above 8 kHz). Use it with "
+                                           "the 16k models or on dull / phone recordings. Adds time.")
             with gr.Column():
                 gr.Markdown("### Step 2 · Extra cleanup (optional, no AI)")
                 with gr.Group():  # one panel instead of three separate cards
@@ -580,7 +630,7 @@ def build_ui():
                         deess_amt = gr.Slider(0, 100, value=50, step=1, scale=3,
                                               label="De-ess amount (50 = up to 9 dB)")
         fx_opts = [do_declick, click_sens, do_deess, deess_amt, do_breath, breath_db]
-        opts = [model, strength, normalize, fmt] + fx_opts
+        opts = [model, strength, normalize, fmt] + fx_opts + [restore]
 
         with gr.Tab("Single file"):
             inp = gr.Audio(type="filepath", label="Original audio (upload or record)",
@@ -600,7 +650,7 @@ def build_ui():
                 out_clean_rem = gr.Audio(label="Step 2: what the cleanup removed", type="filepath")
             status = gr.Textbox(label="Status", lines=3)
 
-            btn1.click(ui_denoise, [inp, model, strength, normalize, fmt],
+            btn1.click(ui_denoise, [inp, model, strength, normalize, fmt, restore],
                        [out_den, out_den_rem, status, state, out_clean, out_clean_rem],
                        api_visibility="private")
             btn2.click(ui_cleanup, [inp, state, normalize, fmt] + fx_opts,
