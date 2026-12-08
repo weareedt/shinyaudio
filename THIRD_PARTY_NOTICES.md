@@ -13,7 +13,7 @@ include its license and NOTICE files and keep the credits below.
 
 | Model in the app | Project / authors | License | Source |
 |---|---|---|---|
-| MossFormer2 48k, MossFormerGAN 16k, FRCRN 16k | ClearerVoice-Studio, Speech Lab, Alibaba Group (Tongyi) | Apache-2.0 | https://github.com/modelscope/ClearerVoice-Studio |
+| MossFormer2 48k, MossFormerGAN 16k, FRCRN 16k, MossFormer2_SR_48K (Restore highs) | ClearerVoice-Studio, Speech Lab, Alibaba Group (Tongyi) | Apache-2.0 | https://github.com/modelscope/ClearerVoice-Studio |
 | Inworld Voice Isolator (offline and realtime) | Inworld AI | Apache-2.0 | https://huggingface.co/inworld/voice-isolator |
 | DeepFilterNet3 | Hendrik Schröter et al. | MIT or Apache-2.0 (dual) | https://github.com/Rikorose/DeepFilterNet |
 

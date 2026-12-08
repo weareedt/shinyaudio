@@ -47,6 +47,11 @@ turn it off, set the environment variable `SHINYAUDIO_NO_UPDATE_CHECK=1`.
 | None | - | only run breath / click / de-ess |
 
 Weights download on first use of each model (Hugging Face / GitHub).
+
+**Restore highs (AI)** (Step 1 checkbox): rebuilds the missing top end of band-limited
+speech with ClearerVoice `MossFormer2_SR_48K`: use it with the 16k models or on phone / old
+recordings. Your own audio is kept below the point where its content stops; only the
+missing highs are added. Full-band audio is left as is. One-off download: about 2 GB.
 Not included: Resemble Enhance (needs an old PyTorch 2.1 that conflicts with the others).
 
 ## How it works: two steps
