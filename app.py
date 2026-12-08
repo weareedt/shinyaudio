@@ -158,9 +158,13 @@ def _get_sr():
 
 
 def restore_highs(y: np.ndarray) -> np.ndarray:
-    """Rebuild the top end (above ~8 kHz) of dull speech with ClearVoice
-    MossFormer2_SR_48K. ClearVoice keeps the original's own band and only adds
-    the missing highs on top, so the voice itself is not changed."""
+    """Rebuild the missing top end of band-limited speech (16k model output,
+    phone / old recordings) with ClearVoice MossFormer2_SR_48K. Only adds
+    sound above where the input's own content stops; full-band audio is
+    returned unchanged without running the model."""
+    fc = _content_cutoff(y)
+    if fc is None:          # already full-band: nothing to restore
+        return y
     try:
         import torch
         no_grad = torch.no_grad()
@@ -176,9 +180,34 @@ def restore_highs(y: np.ndarray) -> np.ndarray:
                 out = cv(input_path=tmp, online_write=False)
             if isinstance(out, dict):
                 out = next(iter(out.values()))
-            return _match_len(out, len(y))
+            out = _match_len(out, len(y))
     finally:
         free_gpu_memory()
+    # ClearVoice's own band guess can be far too low (it rebuilt 4-8 kHz of
+    # real voice, which sounds robotic). Keep every real sample: only take
+    # the generated sound above where the input's own content ends.
+    from scipy.signal import butter, sosfiltfilt
+    sos = butter(8, fc, btype="highpass", fs=SR, output="sos")
+    return (y + sosfiltfilt(sos, out - y)).astype(np.float32)
+
+
+def _content_cutoff(y):
+    """Frequency (Hz) where the audio's own content stops, e.g. ~7.9 kHz for a
+    16k model's output. None if it already reaches the top (nothing to add)."""
+    from scipy.signal import welch
+    f, p = welch(y, SR, nperseg=8192)          # ~6 Hz bins
+    db = 10 * np.log10(p + 1e-20)
+    k = int(round(250 / (f[1] - f[0])))         # smooth over 250 Hz
+    sm = np.convolve(db, np.ones(k) / k, mode="same")
+    step = int(round(1000 / (f[1] - f[0])))     # compare with 1 kHz higher up
+    # a band-limited signal falls off a cliff (> 25 dB within 1 kHz) at its
+    # cutoff; natural speech rolls off far more gently
+    for i in range(np.searchsorted(f, 2500), len(f) - step):
+        if f[i] > 18000:
+            break
+        if sm[i] - sm[i + step] > 25:
+            return float(f[i] - 300)
+    return None
 
 
 def _get_inworld(realtime=False):
@@ -609,8 +638,8 @@ def build_ui():
                 strength = gr.Slider(0, 100, value=100, step=1,
                                      label="Strength % (lower = blend some original back in)")
                 restore = gr.Checkbox(value=False, label="Restore highs (AI)",
-                                      info="Rebuilds the crisp top end (above 8 kHz). Use it with "
-                                           "the 16k models or on dull / phone recordings. Adds time.")
+                                      info="Rebuilds the missing top end. For the 16k models "
+                                           "or band-limited (phone / old) recordings; full-band audio is left as is.")
             with gr.Column():
                 gr.Markdown("### Step 2 · Extra cleanup (optional, no AI)")
                 with gr.Group():  # one panel instead of three separate cards
