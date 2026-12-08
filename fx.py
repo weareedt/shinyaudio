@@ -74,6 +74,11 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
         s, e = bs * blk, be * blk
         mask[max(0, s - pad): min(len(y), e + pad)] = 1.0
         n_clicks += n
+
+    # third pass: clicks / crackle ON TOP of voiced speech (the passes above
+    # miss them: voice pulses are as loud as the clicks there)
+    vgain, n_voiced = _voiced_clicks(y, sr, high, sensitivity, floor)
+    n_clicks += n_voiced
     if n_clicks == 0:
         return y, 0
 
@@ -81,8 +86,75 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
     fade = max(1, int(sr * 0.001))
     mask = uniform_filter1d(maximum_filter1d(mask, fade), fade * 2)
     mask = np.clip(mask, 0, 1)
-    out = low + high * (1.0 - mask)
+    out = low + high * (1.0 - mask) * vgain
     return out.astype(np.float32), n_clicks
+
+
+def _pitch_periods(y, sr):
+    """Per 10 ms frame: the voice's pitch period in seconds (0 = unvoiced).
+    Same analysis as _voiced_frames (16 kHz, 40 ms, window-normalised
+    autocorrelation). Returns (periods, frame_hop_s, first_frame_centre_s)."""
+    ds = max(1, sr // 16000)
+    a = signal.resample_poly(y, 1, ds) if ds > 1 else y
+    asr = sr // ds
+    frame, hop = int(asr * 0.040), int(asr * 0.010)
+    if len(a) <= frame:
+        return np.zeros(0), hop / asr, frame / asr / 2
+    n = 1 + (len(a) - frame) // hop
+    idx = np.arange(frame)[None, :] + hop * np.arange(n)[:, None]
+    w = np.hanning(frame)
+    F = (a[idx] - a[idx].mean(axis=1, keepdims=True)) * w[None, :]
+    nfft = 2 * frame
+    ac = np.fft.irfft(np.abs(np.fft.rfft(F, nfft, axis=1)) ** 2, axis=1)[:, :frame]
+    acw = np.fft.irfft(np.abs(np.fft.rfft(w, nfft)) ** 2)[:frame]
+    ac = (ac / (ac[:, :1] + 1e-12)) / (acw / acw[0] + 1e-12)
+    lo, hi = int(asr / 400), min(int(asr / 60), frame // 2)
+    lag = lo + ac[:, lo:hi].argmax(axis=1)
+    voc = ac[np.arange(n), lag]
+    rms_db = 10 * np.log10(np.mean(F ** 2, axis=1) + 1e-12)
+    per = np.where((voc > 0.45) & (rms_db > rms_db.max() - 50), lag / asr, 0.0)
+    return per, hop / asr, frame / asr / 2
+
+
+def _voiced_clicks(y, sr, high, sensitivity, floor, max_ms=3.0):
+    """Clicks ON TOP of voiced speech (wet mouth crackle while talking).
+
+    A voice pulse's high band repeats every pitch period; a click doesn't. So
+    a 0.5 ms block is a click when it is far louder than the same spot 1 and 2
+    periods before and after (median of the 4, +-1 block for jitter). There
+    the high band is turned down to that reference level, so the voice's own
+    highs stay. Returns (gain for the high band, number of clicks)."""
+    per, fhop, foff = _pitch_periods(y, sr)
+    ones = np.ones(len(y), dtype=np.float32)
+    if not len(per) or not (per > 0).any():
+        return ones, 0
+    blk = max(1, int(sr * 0.0005))
+    nb = len(high) // blk
+    hb = np.abs(high[: nb * blk]).reshape(nb, blk).max(axis=1)
+    tb = (np.arange(nb) + 0.5) * blk / sr
+    fi = np.clip(np.round((tb - foff) / fhop).astype(int), 0, len(per) - 1)
+    P = per[fi]
+    Tb = np.round(P * sr / blk).astype(int)
+    hbm = maximum_filter1d(hb, 3)
+    i = np.arange(nb)
+    ref = np.median(np.stack([hbm[np.clip(i + m * Tb, 0, nb - 1)] for m in (-2, -1, 1, 2)]),
+                    axis=0) + 1e-9
+    s = float(np.clip(sensitivity, 0, 150)) / 100.0
+    k = 6.0 - 3.0 * min(s, 1.0) - 0.7 * max(0.0, s - 1.0)      # 6x .. 3x .. 2.3x
+    hit = (P > 0) & (hb > k * ref) & (hb > floor)
+    idx = np.flatnonzero(np.diff(np.concatenate(([0], hit.astype(np.int8), [0]))))
+    g = np.ones(nb)
+    n = 0
+    for a, b in zip(idx[::2], idx[1::2]):
+        if (b - a) * blk / sr <= max_ms / 1000:
+            lo_, hi_ = max(0, a - 1), min(nb, b + 1)
+            g[lo_:hi_] = np.minimum(g[lo_:hi_], 1.2 * ref[a:b].max() / hb[a:b].max())
+            n += 1
+    if n == 0:
+        return ones, 0
+    gs = np.ones(len(y))
+    gs[: nb * blk] = np.repeat(g, blk)
+    return uniform_filter1d(gs, 2 * blk).astype(np.float32), n   # ~1 ms fades
 
 
 def _click_thresholds(sensitivity):
