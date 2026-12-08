@@ -49,13 +49,25 @@ turn it off, set the environment variable `SHINYAUDIO_NO_UPDATE_CHECK=1`.
 Weights download on first use of each model (Hugging Face / GitHub).
 Not included: Resemble Enhance (needs an old PyTorch 2.1 that conflicts with the others).
 
+## How it works: two steps
+1. **AI denoise**: pick a model, click **1 · AI denoise**. Listen to the result and to
+   "what the AI removed". Often this is all you need.
+2. **Extra cleanup** (optional, no AI): turn on breaths / mouth clicks / de-ess and click
+   **2 · Apply extra cleanup**. It runs on the step 1 result, without running the AI again,
+   so you can try different settings quickly and compare.
+   **Only need the cleanup?** Skip step 1 and click step 2 directly: it runs on the original.
+
+Files: step 1 saves `*_denoised` and `*_denoised_removed`; step 2 saves `*_clean` and
+`*_cleanup_removed`.
+
 ## Controls
 - **Strength**: 100 = fully cleaned, 85-95 often sounds more natural
-- **What was removed**: listen to this to check the model isn't eating your voice
-- **Batch** tab: many files at once
+- **What ... removed**: listen to these to check nothing is eating your voice
+- **Batch** tab: many files at once; runs step 1, then whichever step 2 effects are on.
+  Pick model **None** to run only the cleanup.
 
 ## Extra cleanup (no AI model, fast on CPU) - `fx.py`
-Runs after the denoise, in this order: denoise -> breaths -> de-click -> de-ess -> normalize.
+Step 2, in this order: breaths -> de-click -> de-ess (then normalize, if on).
 - **Reduce breaths**: lowers unvoiced, non-sibilant sounds lasting 0.18-1.2 s between phrases
   ("h", "f", "s" are too short/bright and are kept). 20 dB = natural, 40 = removed.
   Tip: Inworld keeps breaths on purpose; MossFormer already lowers some.
@@ -66,7 +78,6 @@ Runs after the denoise, in this order: denoise -> breaths -> de-click -> de-ess 
   were removed. Raise sensitivity if some remain; lower it if "t"/"k" sounds get dull.
 - **De-ess**: turns down 4.5-10 kHz only while an "s"/"sh" dominates. 50 = up to 9 dB.
   Go higher for harsh mics; if the voice starts to lisp, go lower.
-- Pick model **None** to run only de-click / de-ess on audio that is already clean.
 
 ## License
 ShinyAudio's code is MIT-licensed (see `LICENSE`). The AI models and Python packages it

@@ -257,32 +257,126 @@ def save(y: np.ndarray, stem: str, suffix: str, fmt: str) -> str:
 # --------------------------------------------------------------------------
 # Main processing
 # --------------------------------------------------------------------------
-def process_one(path, model_name, strength, normalize, fmt,
-                do_declick=False, click_sens=50, do_deess=False, deess_amt=50,
-                do_breath=False, breath_db=20):
-    y = load_audio_48k_mono(path)
+# Two steps, usable on their own:
+#   step 1  AI denoise      original -> model -> strength blend
+#   step 2  extra cleanup   (step 1 result or original) -> breath -> click -> de-ess
+# Each step saves its result and "what was removed" by that step. Peak
+# normalising is applied to the saved result only; the next step always works
+# on the un-normalised audio, so "removed" stays exact.
+
+def denoise_step(y, model_name, strength):
     voice = run_model(model_name, y)
     s = strength / 100.0
-    # strength = how much of the original is replaced by the clean voice.
-    out = s * voice + (1 - s) * y
-    n_clicks = n_breaths = 0
+    # strength = how much of the original is replaced by the clean voice
+    return (s * voice + (1 - s) * y).astype(np.float32)
+
+
+def cleanup_step(y, do_declick=False, click_sens=50, do_deess=False, deess_amt=50,
+                 do_breath=False, breath_db=20):
+    """Returns (audio, n_breaths, n_clicks)."""
+    out, n_breaths, n_clicks = y, 0, 0
     if do_breath:
         out, n_breaths = fx.debreath(out, SR, breath_db)
     if do_declick:
         out, n_clicks = fx.declick(out, SR, click_sens)
     if do_deess:
         out = fx.deess(out, SR, deess_amt)
-    noise = y - out  # everything that was taken away
-    process_one.last_clicks = n_clicks
-    process_one.last_breaths = n_breaths
+    return out.astype(np.float32), n_breaths, n_clicks
+
+
+def _finish(out, removed, stem, suffix, removed_suffix, normalize, fmt):
     if normalize:
         out = normalize_peak(out)
-    stem = f"{Path(path).stem}_{time.strftime('%H%M%S')}"
-    return (save(out, stem, "clean", fmt),
-            save(noise, stem, "removed", fmt),
-            len(y) / SR)
+    return save(out, stem, suffix, fmt), save(removed, stem, removed_suffix, fmt)
 
 
+def _stem(path):
+    return f"{Path(path).stem}_{time.strftime('%H%M%S')}"
+
+
+def _any_cleanup(do_declick, do_deess, do_breath):
+    return bool(do_declick or do_deess or do_breath)
+
+
+def _cleanup_report(do_breath, n_breaths, do_declick, n_clicks, do_deess):
+    parts = []
+    if do_breath:
+        parts.append(f"breaths reduced: {n_breaths}")
+    if do_declick:
+        parts.append(f"mouth clicks removed: {n_clicks}")
+    if do_deess:
+        parts.append("de-ess on")
+    return ", ".join(parts)
+
+
+def process_one(path, model_name, strength, normalize, fmt,
+                do_declick=False, click_sens=50, do_deess=False, deess_amt=50,
+                do_breath=False, breath_db=20):
+    """Both steps in one go (Batch tab and the /denoise_single API)."""
+    y = load_audio_48k_mono(path)
+    out = denoise_step(y, model_name, strength)
+    out, n_breaths, n_clicks = cleanup_step(out, do_declick, click_sens, do_deess,
+                                            deess_amt, do_breath, breath_db)
+    process_one.last_clicks = n_clicks
+    process_one.last_breaths = n_breaths
+    clean, removed = _finish(out, y - out, _stem(path), "clean", "removed", normalize, fmt)
+    return clean, removed, len(y) / SR
+
+
+# ---- Single file, step 1 -------------------------------------------------
+def ui_denoise(path, model_name, strength, normalize, fmt, progress=gr.Progress()):
+    if not path:
+        raise gr.Error("Upload or record some audio first.")
+    progress(0.1, desc=f"Running {model_name.split(' - ')[0]} (first use downloads weights)...")
+    t0 = time.time()
+    y = load_audio_48k_mono(path)
+    out = denoise_step(y, model_name, strength)
+    stem = _stem(path)
+    den, rem = _finish(out, y - out, stem, "denoised", "denoised_removed", normalize, fmt)
+    # keep the un-normalised result for step 2
+    raw = OUT_DIR / ".work" / f"{stem}_step1.npy"
+    raw.parent.mkdir(exist_ok=True)
+    for old in raw.parent.glob("*.npy"):      # drop step 1 copies older than a day
+        if time.time() - old.stat().st_mtime > 86400:
+            old.unlink(missing_ok=True)
+    np.save(raw, out)
+    state = {"input": path, "raw": str(raw), "stem": stem}
+    msg = (f"Step 1 done: {len(y) / SR:.1f}s of audio in {time.time() - t0:.1f}s "
+           f"({device_info()}).\nSaved to: {den}\n"
+           "Listen, then run step 2 if it still needs cleanup.")
+    return den, rem, msg, state, gr.update(value=None), gr.update(value=None)
+
+
+# ---- Single file, step 2 -------------------------------------------------
+def ui_cleanup(path, state, normalize, fmt, do_declick, click_sens, do_deess, deess_amt,
+               do_breath, breath_db, progress=gr.Progress()):
+    if not path:
+        raise gr.Error("Upload or record some audio first.")
+    if not _any_cleanup(do_declick, do_deess, do_breath):
+        raise gr.Error("Turn on at least one of: Reduce breaths, Remove mouth clicks, De-ess.")
+    progress(0.2, desc="Extra cleanup...")
+    t0 = time.time()
+    if state and state.get("input") == path and Path(state["raw"]).exists():
+        y = np.load(state["raw"])
+        stem, source = state["stem"], "the step 1 result"
+    else:
+        y = load_audio_48k_mono(path)
+        stem, source = _stem(path), "the original (step 1 not run)"
+    out, n_breaths, n_clicks = cleanup_step(y, do_declick, click_sens, do_deess,
+                                            deess_amt, do_breath, breath_db)
+    clean, rem = _finish(out, y - out, stem, "clean", "cleanup_removed", normalize, fmt)
+    msg = (f"Step 2 done on {source} in {time.time() - t0:.1f}s: "
+           f"{_cleanup_report(do_breath, n_breaths, do_declick, n_clicks, do_deess)}.\n"
+           f"Saved to: {clean}")
+    return clean, rem, msg
+
+
+def ui_new_input(_):
+    """New file: forget the old step 1 result and clear the result players."""
+    return None, None, None, None, None, ""
+
+
+# ---- API: both steps in one call (kept for scripts) ----------------------
 def denoise_single(path, model_name, strength, normalize, fmt,
                    do_declick, click_sens, do_deess, deess_amt,
                    do_breath, breath_db, progress=gr.Progress()):
@@ -312,8 +406,8 @@ def denoise_batch(files, model_name, strength, normalize, fmt,
         progress(i / len(files), desc=f"{i + 1}/{len(files)}: {Path(p).name}")
         try:
             clean, _, dur = process_one(p, model_name, strength, normalize, fmt,
-                                            do_declick, click_sens, do_deess, deess_amt,
-                                            do_breath, breath_db)
+                                        do_declick, click_sens, do_deess, deess_amt,
+                                        do_breath, breath_db)
             outs.append(clean)
             log.append(f"OK    {Path(p).name} ({dur:.1f}s)")
         except Exception as e:
@@ -335,48 +429,75 @@ def build_ui():
                   None, update_md, api_visibility="private")
 
         with gr.Row():
-            model = gr.Dropdown(MODELS, value=MODEL_MOSS, label="Denoise model",
-                                info="16k models cut everything above 8 kHz (sounds duller) but can be stronger on heavy noise")
-            strength = gr.Slider(0, 100, value=100, step=1,
-                                 label="Strength % (lower = blend some original back in)")
-        with gr.Row():
-            normalize = gr.Checkbox(value=True, label="Normalize output to -1 dB peak")
+            normalize = gr.Checkbox(value=True, label="Normalize results to -1 dB peak")
             fmt = gr.Radio(["WAV", "FLAC"], value="WAV", label="Output format")
-        with gr.Accordion("Extra cleanup: breaths, mouth clicks & harsh S", open=True):
-            with gr.Row():
-                do_breath = gr.Checkbox(value=False, label="Reduce breaths")
-                breath_db = gr.Slider(0, 40, value=20, step=1,
-                                      label="Breath reduction dB (40 = remove)")
-            with gr.Row():
-                do_declick = gr.Checkbox(value=False, label="Remove mouth clicks")
-                click_sens = gr.Slider(0, 100, value=50, step=1,
-                                       label="Click sensitivity (higher = catch more)")
-            with gr.Row():
-                do_deess = gr.Checkbox(value=False, label="De-ess (soften S / SH)")
-                deess_amt = gr.Slider(0, 100, value=50, step=1,
-                                      label="De-ess amount (50 = up to 9 dB)")
-        opts = [model, strength, normalize, fmt, do_declick, click_sens, do_deess, deess_amt,
-                do_breath, breath_db]
+
+        # settings live outside the tabs so Batch uses the same ones
+        with gr.Row(equal_height=False):
+            with gr.Column():
+                gr.Markdown("### Step 1 · AI denoise")
+                model = gr.Dropdown(MODELS, value=MODEL_MOSS, label="Denoise model",
+                                    info="16k models cut everything above 8 kHz (sounds duller) but can be stronger on heavy noise")
+                strength = gr.Slider(0, 100, value=100, step=1,
+                                     label="Strength % (lower = blend some original back in)")
+            with gr.Column():
+                gr.Markdown("### Step 2 · Extra cleanup (optional, no AI)")
+                with gr.Row():
+                    do_breath = gr.Checkbox(value=False, label="Reduce breaths", scale=1)
+                    breath_db = gr.Slider(0, 40, value=20, step=1, scale=2,
+                                          label="Breath reduction dB (40 = remove)")
+                with gr.Row():
+                    do_declick = gr.Checkbox(value=False, label="Remove mouth clicks", scale=1)
+                    click_sens = gr.Slider(0, 100, value=50, step=1, scale=2,
+                                           label="Click sensitivity (higher = catch more)")
+                with gr.Row():
+                    do_deess = gr.Checkbox(value=False, label="De-ess (soften S / SH)", scale=1)
+                    deess_amt = gr.Slider(0, 100, value=50, step=1, scale=2,
+                                          label="De-ess amount (50 = up to 9 dB)")
+        fx_opts = [do_declick, click_sens, do_deess, deess_amt, do_breath, breath_db]
+        opts = [model, strength, normalize, fmt] + fx_opts
 
         with gr.Tab("Single file"):
-            inp = gr.Audio(type="filepath", label="Noisy audio (upload or record)",
+            inp = gr.Audio(type="filepath", label="Original audio (upload or record)",
                            sources=["upload", "microphone"])
-            btn = gr.Button("Denoise", variant="primary")
+            state = gr.State(None)
+
+            btn1 = gr.Button("1 · AI denoise", variant="primary")
             with gr.Row():
-                out_clean = gr.Audio(label="Cleaned", type="filepath")
-                out_noise = gr.Audio(label="What was removed", type="filepath")
-            status = gr.Textbox(label="Status", lines=2)
-            btn.click(denoise_single, [inp] + opts,
-                      [out_clean, out_noise, status])
+                out_den = gr.Audio(label="Step 1: denoised", type="filepath")
+                out_den_rem = gr.Audio(label="Step 1: what the AI removed", type="filepath")
+
+            btn2 = gr.Button("2 · Apply extra cleanup", variant="secondary")
+            gr.Markdown("Runs on the step 1 result. **Only need the cleanup?** Skip step 1 "
+                        "and click this straight away: it then runs on the original.")
+            with gr.Row():
+                out_clean = gr.Audio(label="Step 2: final (denoised + cleanup)", type="filepath")
+                out_clean_rem = gr.Audio(label="Step 2: what the cleanup removed", type="filepath")
+            status = gr.Textbox(label="Status", lines=3)
+
+            btn1.click(ui_denoise, [inp, model, strength, normalize, fmt],
+                       [out_den, out_den_rem, status, state, out_clean, out_clean_rem],
+                       api_visibility="private")
+            btn2.click(ui_cleanup, [inp, state, normalize, fmt] + fx_opts,
+                       [out_clean, out_clean_rem, status], api_visibility="private")
+            inp.change(ui_new_input, inp,
+                       [state, out_den, out_den_rem, out_clean, out_clean_rem, status],
+                       api_visibility="private")
+
+            # API only: both steps in one call (no button on the page)
+            api_btn = gr.Button(visible=False)
+            api_btn.click(denoise_single, [inp] + opts,
+                          [out_clean, out_clean_rem, status], api_name="denoise_single")
 
         with gr.Tab("Batch"):
+            gr.Markdown("Runs step 1 and then any step 2 effects that are turned on, "
+                        "with the settings above.")
             files = gr.File(file_count="multiple", type="filepath",
                             label="Audio or video files")
-            bbtn = gr.Button("Denoise all", variant="primary")
+            bbtn = gr.Button("Process all", variant="primary")
             bout = gr.File(label="Results", file_count="multiple")
             blog = gr.Textbox(label="Log", lines=8)
-            bbtn.click(denoise_batch, [files] + opts,
-                       [bout, blog])
+            bbtn.click(denoise_batch, [files] + opts, [bout, blog])
     return demo
 
 
