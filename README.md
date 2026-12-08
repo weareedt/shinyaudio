@@ -28,6 +28,13 @@ Windows: double-click **run.bat**. Mac: **run.command**. The browser opens at ht
 
 Results are saved in `.\outputs` (`*_clean` and `*_removed`).
 
+## Updates
+The version is shown next to the title. When a newer version is published, a banner at the
+top of the page says so. Pinokio: stop the app, click **Update**, then **Start**. Manual
+install: `git pull`, then run setup again.
+The check reads one small file from GitHub when the page opens (at most once an hour). To
+turn it off, set the environment variable `SHINYAUDIO_NO_UPDATE_CHECK=1`.
+
 ## Models
 | Model | Rate | Best for |
 |---|---|---|

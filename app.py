@@ -26,6 +26,56 @@ ROOT = Path(__file__).resolve().parent
 OUT_DIR = ROOT / "outputs"
 OUT_DIR.mkdir(exist_ok=True)
 
+
+# --------------------------------------------------------------------------
+# Version + update check
+# --------------------------------------------------------------------------
+# Bump VERSION when you publish a change users should get: the update banner only
+# appears when the VERSION on GitHub is newer than the local one.
+VERSION_URL = "https://raw.githubusercontent.com/weareedt/shinyaudio/main/VERSION"
+
+
+def _read_version():
+    try:
+        return (ROOT / "VERSION").read_text().strip()
+    except OSError:
+        return "0.0.0"
+
+
+__version__ = _read_version()
+
+
+def _ver_tuple(v):
+    try:
+        return tuple(int(x) for x in v.strip().split("."))
+    except ValueError:
+        return (0,)
+
+
+_update_cache = {"t": 0.0, "msg": ""}
+
+
+def update_banner():
+    """Markdown for a banner if GitHub has a newer VERSION, else "".
+    Checked at most once an hour; silent when offline or disabled."""
+    if os.environ.get("SHINYAUDIO_NO_UPDATE_CHECK"):
+        return ""
+    if time.time() - _update_cache["t"] < 3600:
+        return _update_cache["msg"]
+    msg = ""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(VERSION_URL, timeout=4) as r:
+            latest = r.read(32).decode("utf-8", "ignore").strip()
+        if _ver_tuple(latest) > _ver_tuple(__version__):
+            msg = (f"### ⬆️ Update available: version {latest} (you have {__version__})\n"
+                   "**Pinokio:** stop the app, click **Update**, then **Start**. "
+                   "**Manual install:** `git pull`, then run setup again.")
+    except Exception:
+        pass
+    _update_cache.update(t=time.time(), msg=msg)
+    return msg
+
 MODEL_MOSS = "MossFormer2 48k (ClearerVoice) - default"
 MODEL_INWORLD = "Inworld Voice Isolator 48k"
 MODEL_INWORLD_RT = "Inworld Voice Isolator 48k - realtime variant"
@@ -277,9 +327,12 @@ def denoise_batch(files, model_name, strength, normalize, fmt,
 # --------------------------------------------------------------------------
 def build_ui():
     with gr.Blocks(title="ShinyAudio - AI Denoise") as demo:
-        gr.Markdown("# ✨ ShinyAudio — AI speech denoise\n"
+        gr.Markdown(f"# ✨ ShinyAudio — AI speech denoise <sup>v{__version__}</sup>\n"
                     f"Running on **{device_info()}**. Works best on speech "
                     "(voice, podcasts, interviews). For music, use a stem separator instead.")
+        update_md = gr.Markdown(visible=False)
+        demo.load(lambda: gr.update(value=(m := update_banner()), visible=bool(m)),
+                  None, update_md, api_visibility="private")
 
         with gr.Row():
             model = gr.Dropdown(MODELS, value=MODEL_MOSS, label="Denoise model",
