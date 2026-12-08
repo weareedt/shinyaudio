@@ -616,6 +616,17 @@ def denoise_batch(files, model_name, strength, normalize, fmt,
 # --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
+# Pause every <audio>/<video> on the page, also those inside the players'
+# shadow DOM (the waveform player keeps its media element there).
+STOP_PLAYERS_JS = """() => {
+  const walk = (root) => {
+    root.querySelectorAll("audio, video").forEach((m) => m.pause());
+    root.querySelectorAll("*").forEach((el) => { if (el.shadowRoot) walk(el.shadowRoot); });
+  };
+  walk(document);
+}"""
+
+
 def build_ui():
     with gr.Blocks(title="ShinyAudio - AI Denoise") as demo:
         gr.Markdown(f"# ✨ ShinyAudio — AI speech denoise <sup>v{__version__}</sup>\n"
@@ -679,6 +690,9 @@ def build_ui():
                 out_clean_rem = gr.Audio(label="Step 2: what the cleanup removed", type="filepath")
             status = gr.Textbox(label="Status", lines=3)
 
+            # stop any player that is still playing when a step starts again
+            for b in (btn1, btn2):
+                b.click(None, js=STOP_PLAYERS_JS, api_visibility="private")
             btn1.click(ui_denoise, [inp, model, strength, normalize, fmt, restore],
                        [out_den, out_den_rem, status, state, out_clean, out_clean_rem],
                        api_visibility="private")
