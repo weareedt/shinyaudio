@@ -405,9 +405,10 @@ def save(y: np.ndarray, stem: str, suffix: str, fmt: str, channels: int = 1) -> 
 # --------------------------------------------------------------------------
 # Main processing
 # --------------------------------------------------------------------------
-# Two steps, usable on their own:
+# Three steps, each usable on its own:
 #   step 1  AI denoise      original -> model -> strength blend
 #   step 2  extra cleanup   (step 1 result or original) -> breath -> click -> de-ess
+#   step 3  voice tone      (latest result or original) -> pitch -> EQ -> softness -> loudness
 # Each step saves its result and "what was removed" by that step. Peak
 # normalising is applied to the saved result only; the next step always works
 # on the un-normalised audio, so "removed" stays exact.
@@ -438,6 +439,38 @@ def cleanup_step(y, do_declick=False, click_sens=50, do_deess=False, deess_amt=5
     return out.astype(np.float32), n_breaths, n_clicks
 
 
+LOUDNESS = {  # Step 3 loudness choices -> target LUFS (None = off)
+    "Off (use the -1 dB peak setting)": None,
+    "-16 LUFS (podcasts)": -16.0,
+    "-14 LUFS (YouTube, Spotify)": -14.0,
+    "-19 LUFS (quieter podcast)": -19.0,
+    "-23 LUFS (broadcast, EBU R128)": -23.0,
+}
+LOUD_OFF = next(iter(LOUDNESS))
+TONE_DEFAULTS = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, LOUD_OFF)  # pitch bass warmth presence air softness loud
+
+
+def _any_tone(pitch, bass, warmth, presence, air, softness, loud):
+    return any(abs(float(v)) > 1e-6 for v in (pitch, bass, warmth, presence, air, softness)) \
+        or LOUDNESS.get(loud) is not None
+
+
+def tone_step(y, pitch=0.0, bass=0.0, warmth=0.0, presence=0.0, air=0.0, softness=0.0):
+    return fx.voice_tone(y, SR, bass_db=bass, warmth_db=warmth, presence_db=presence,
+                         air_db=air, softness=softness, semitones=pitch)
+
+
+def _level(out, normalize, loud):
+    """Final level: LUFS target (with -1 dB peak limiter) if chosen, else the
+    peak normalise checkbox. Returns (audio, note)."""
+    target = LOUDNESS.get(loud)
+    if target is not None:
+        out, before = fx.loudness(out, SR, target)
+        return out, (f"loudness {before:.1f} -> {target:.0f} LUFS" if np.isfinite(before)
+                     else "loudness: audio too quiet to measure, left as is")
+    return (normalize_peak(out) if normalize else out), ""
+
+
 def _finish(out, removed, stem, suffix, removed_suffix, normalize, fmt, channels=1):
     if normalize:
         out = normalize_peak(out)
@@ -466,17 +499,23 @@ def _cleanup_report(do_breath, n_breaths, do_declick, n_clicks, do_deess):
 
 def process_one(path, model_name, strength, normalize, fmt,
                 do_declick=False, click_sens=50, do_deess=False, deess_amt=50,
-                do_breath=False, breath_db=20, restore=False):
-    """Both steps in one go (Batch tab and the /denoise_single API)."""
+                do_breath=False, breath_db=20, restore=False,
+                pitch=0.0, bass=0.0, warmth=0.0, presence=0.0, air=0.0, softness=0.0,
+                loud=LOUD_OFF):
+    """All steps in one go (Batch tab and the /denoise_single API). "removed"
+    is what steps 1 + 2 took out (step 3 changes tone, it removes nothing)."""
     y = load_audio_48k_mono(path)
     out = denoise_step(y, model_name, strength, restore)
     out, n_breaths, n_clicks = cleanup_step(out, do_declick, click_sens, do_deess,
                                             deess_amt, do_breath, breath_db)
     process_one.last_clicks = n_clicks
     process_one.last_breaths = n_breaths
-    clean, removed = _finish(out, y - out, _stem(path), "clean", "removed", normalize, fmt,
-                             input_channels(path))
-    return clean, removed, len(y) / SR
+    removed = y - out
+    out = tone_step(out, pitch, bass, warmth, presence, air, softness)
+    out, process_one.last_level = _level(out, normalize, loud)
+    stem, ch = _stem(path), input_channels(path)
+    return (save(out, stem, "clean", fmt, ch), save(removed, stem, "removed", fmt, ch),
+            len(y) / SR)
 
 
 # ---- Progress messages ---------------------------------------------------
@@ -519,6 +558,28 @@ def _note_speed(model_name, seconds, took):
         _speed[model_name] = took / seconds
 
 
+# ---- Single file: un-normalised step results, for the next step ----------
+def _keep_raw(out, stem, step):
+    raw = OUT_DIR / ".work" / f"{stem}_step{step}.npy"
+    raw.parent.mkdir(exist_ok=True)
+    for old in raw.parent.glob("*.npy"):      # drop copies older than a day
+        if time.time() - old.stat().st_mtime > 86400:
+            old.unlink(missing_ok=True)
+    np.save(raw, out)
+    return str(raw)
+
+
+def _latest(path, state, keys):
+    """The newest un-normalised result for this input among `keys`
+    (e.g. ("raw2", "raw")), else None."""
+    if not state or state.get("input") != path:
+        return None
+    for k in keys:
+        if state.get(k) and Path(state[k]).exists():
+            return k
+    return None
+
+
 # ---- Single file, step 1 -------------------------------------------------
 def ui_denoise(path, model_name, strength, normalize, fmt, restore=False,
                progress=gr.Progress()):
@@ -539,18 +600,11 @@ def ui_denoise(path, model_name, strength, normalize, fmt, restore=False,
     stem = _stem(path)
     den, rem = _finish(out, y - out, stem, "denoised", "denoised_removed", normalize, fmt,
                        input_channels(path))
-    # keep the un-normalised result for step 2
-    raw = OUT_DIR / ".work" / f"{stem}_step1.npy"
-    raw.parent.mkdir(exist_ok=True)
-    for old in raw.parent.glob("*.npy"):      # drop step 1 copies older than a day
-        if time.time() - old.stat().st_mtime > 86400:
-            old.unlink(missing_ok=True)
-    np.save(raw, out)
-    state = {"input": path, "raw": str(raw), "stem": stem}
+    state = {"input": path, "stem": stem, "raw": _keep_raw(out, stem, 1)}
     msg = (f"Step 1 done: {len(y) / SR:.1f}s of audio in {time.time() - t0:.1f}s "
            f"({device_info()}).\nSaved to: {den}\n"
-           "Listen, then run step 2 if it still needs cleanup.")
-    return den, rem, msg, state, gr.update(value=None), gr.update(value=None)
+           "Listen, then run step 2 or 3 if it still needs work.")
+    return den, rem, msg, state, None, None, None
 
 
 # ---- Single file, step 2 -------------------------------------------------
@@ -562,31 +616,59 @@ def ui_cleanup(path, state, normalize, fmt, do_declick, click_sens, do_deess, de
         raise gr.Error("Turn on at least one of: Reduce breaths, Remove mouth clicks, De-ess.")
     progress(0.2, desc="Extra cleanup...")
     t0 = time.time()
-    if state and state.get("input") == path and Path(state["raw"]).exists():
+    if _latest(path, state, ("raw",)):
         y = np.load(state["raw"])
         stem, source = state["stem"], "the step 1 result"
+        state = {k: v for k, v in state.items() if k != "raw2"}
     else:
         y = load_audio_48k_mono(path)
         stem, source = _stem(path), "the original (step 1 not run)"
+        state = {"input": path, "stem": stem}
     out, n_breaths, n_clicks = cleanup_step(y, do_declick, click_sens, do_deess,
                                             deess_amt, do_breath, breath_db)
     clean, rem = _finish(out, y - out, stem, "clean", "cleanup_removed", normalize, fmt,
                          input_channels(path))
+    state["raw2"] = _keep_raw(out, stem, 2)
     msg = (f"Step 2 done on {source} in {time.time() - t0:.1f}s: "
            f"{_cleanup_report(do_breath, n_breaths, do_declick, n_clicks, do_deess)}.\n"
            f"Saved to: {clean}")
-    return clean, rem, msg
+    return clean, rem, msg, state, None
+
+
+# ---- Single file, step 3 -------------------------------------------------
+def ui_tone(path, state, normalize, fmt, pitch, bass, warmth, presence, air, softness, loud,
+            progress=gr.Progress()):
+    if not path:
+        raise gr.Error("Upload or record some audio first.")
+    if not _any_tone(pitch, bass, warmth, presence, air, softness, loud):
+        raise gr.Error("All voice tone controls are at 0 and loudness is off: nothing to change.")
+    progress(0.2, desc="Voice tone...")
+    t0 = time.time()
+    k = _latest(path, state, ("raw2", "raw"))
+    if k:
+        y, stem = np.load(state[k]), state["stem"]
+        source = "the step 2 result" if k == "raw2" else "the step 1 result"
+    else:
+        y, stem, source = load_audio_48k_mono(path), _stem(path), "the original"
+    out = tone_step(y, pitch, bass, warmth, presence, air, softness)
+    out, note = _level(out, normalize, loud)
+    res = save(out, stem, "tone", fmt, input_channels(path))
+    msg = (f"Step 3 done on {source} in {time.time() - t0:.1f}s"
+           + (f" ({note})" if note else "") + f".\nSaved to: {res}")
+    return res, msg
 
 
 def ui_new_input(_):
-    """New file: forget the old step 1 result and clear the result players."""
-    return None, None, None, None, None, ""
+    """New file: forget the old step results and clear the result players."""
+    return None, None, None, None, None, None, ""
 
 
 # ---- API: both steps in one call (kept for scripts) ----------------------
 def denoise_single(path, model_name, strength, normalize, fmt,
                    do_declick, click_sens, do_deess, deess_amt,
-                   do_breath, breath_db, restore=False, progress=gr.Progress()):
+                   do_breath, breath_db, restore=False,
+                   pitch=0.0, bass=0.0, warmth=0.0, presence=0.0, air=0.0, softness=0.0,
+                   loud=LOUD_OFF, progress=gr.Progress()):
     if not path:
         raise gr.Error("Upload or record some audio first.")
     t0 = time.time()
@@ -596,18 +678,23 @@ def denoise_single(path, model_name, strength, normalize, fmt,
     progress(0.1, desc=f"Running {model_label(model_name)}...")
     clean, removed, dur = process_one(path, model_name, strength, normalize, fmt,
                                       do_declick, click_sens, do_deess, deess_amt,
-                                      do_breath, breath_db, restore)
+                                      do_breath, breath_db, restore,
+                                      pitch, bass, warmth, presence, air, softness, loud)
     took = time.time() - t0
     msg = (f"Done: {dur:.1f}s of audio in {took:.1f}s ({device_info()}).\n"
            + (f"Breaths reduced: {process_one.last_breaths}\n" if do_breath else "")
            + (f"Mouth clicks removed: {process_one.last_clicks}\n" if do_declick else "")
+           + (f"{process_one.last_level[0].upper()}{process_one.last_level[1:]}\n"
+              if process_one.last_level else "")
            + f"Saved to: {clean}")
     return clean, removed, msg
 
 
 def denoise_batch(files, model_name, strength, normalize, fmt,
                   do_declick, click_sens, do_deess, deess_amt,
-                  do_breath, breath_db, restore=False, progress=gr.Progress()):
+                  do_breath, breath_db, restore=False,
+                  pitch=0.0, bass=0.0, warmth=0.0, presence=0.0, air=0.0, softness=0.0,
+                  loud=LOUD_OFF, progress=gr.Progress()):
     if not files:
         raise gr.Error("Add some files first.")
     outs, log = [], []
@@ -620,7 +707,8 @@ def denoise_batch(files, model_name, strength, normalize, fmt,
         try:
             clean, _, dur = process_one(p, model_name, strength, normalize, fmt,
                                         do_declick, click_sens, do_deess, deess_amt,
-                                        do_breath, breath_db, restore)
+                                        do_breath, breath_db, restore,
+                                        pitch, bass, warmth, presence, air, softness, loud)
             outs.append(clean)
             log.append(f"OK    {Path(p).name} ({dur:.1f}s)")
         except Exception as e:
@@ -685,8 +773,27 @@ def build_ui():
                                                container=False, scale=1, min_width=160)
                         deess_amt = gr.Slider(0, 100, value=50, step=1, scale=3,
                                               label="De-ess amount (50 = up to 9 dB)")
+        gr.Markdown("### Step 3 · Voice tone (optional, no AI)")
+        with gr.Group():
+            with gr.Row():
+                pitch = gr.Slider(-4, 4, value=0, step=0.5, label="Pitch (semitones)",
+                                  info="Keeps the voice's natural tone; ±2 stays natural")
+                softness = gr.Slider(0, 100, value=0, step=1, label="Softness",
+                                     info="Takes the edge off harsh, shouty parts (2-6 kHz)")
+                loud = gr.Dropdown(list(LOUDNESS), value=LOUD_OFF, label="Loudness",
+                                   info="Even out level to a standard; peaks kept under -1 dB")
+            with gr.Row():
+                bass = gr.Slider(-12, 12, value=0, step=0.5, label="Bass dB (120 Hz)",
+                                 info="Body, chest")
+                warmth = gr.Slider(-6, 6, value=0, step=0.5, label="Warmth dB (300 Hz)",
+                                   info="Fullness; minus = less boxy")
+                presence = gr.Slider(-6, 6, value=0, step=0.5, label="Presence dB (3.5 kHz)",
+                                     info="Clarity, forwardness")
+                air = gr.Slider(-6, 6, value=0, step=0.5, label="Air dB (10 kHz)",
+                                info="Sparkle, breathiness")
         fx_opts = [do_declick, click_sens, do_deess, deess_amt, do_breath, breath_db]
-        opts = [model, strength, normalize, fmt] + fx_opts + [restore]
+        tone_opts = [pitch, bass, warmth, presence, air, softness, loud]
+        opts = [model, strength, normalize, fmt] + fx_opts + [restore] + tone_opts
 
         with gr.Tab("Single file"):
             inp = gr.Audio(type="filepath", label="Original audio (upload or record)",
@@ -704,18 +811,26 @@ def build_ui():
             with gr.Row():
                 out_clean = gr.Audio(label="Step 2: final (denoised + cleanup)", type="filepath")
                 out_clean_rem = gr.Audio(label="Step 2: what the cleanup removed", type="filepath")
+
+            btn3 = gr.Button("3 · Apply voice tone", variant="secondary")
+            gr.Markdown("Runs on the newest result above (step 2, else step 1), "
+                        "or on the original if neither was run.")
+            out_tone = gr.Audio(label="Step 3: with voice tone", type="filepath")
             status = gr.Textbox(label="Status", lines=3)
 
             # stop any player that is still playing when a step starts again
-            for b in (btn1, btn2):
+            for b in (btn1, btn2, btn3):
                 b.click(None, js=STOP_PLAYERS_JS, api_visibility="private")
             btn1.click(ui_denoise, [inp, model, strength, normalize, fmt, restore],
-                       [out_den, out_den_rem, status, state, out_clean, out_clean_rem],
+                       [out_den, out_den_rem, status, state, out_clean, out_clean_rem, out_tone],
                        api_visibility="private")
             btn2.click(ui_cleanup, [inp, state, normalize, fmt] + fx_opts,
-                       [out_clean, out_clean_rem, status], api_visibility="private")
+                       [out_clean, out_clean_rem, status, state, out_tone],
+                       api_visibility="private")
+            btn3.click(ui_tone, [inp, state, normalize, fmt] + tone_opts,
+                       [out_tone, status], api_visibility="private")
             inp.change(ui_new_input, inp,
-                       [state, out_den, out_den_rem, out_clean, out_clean_rem, status],
+                       [state, out_den, out_den_rem, out_clean, out_clean_rem, out_tone, status],
                        api_visibility="private")
 
             # API only: both steps in one call (no button on the page)
@@ -724,8 +839,8 @@ def build_ui():
                           [out_clean, out_clean_rem, status], api_name="denoise_single")
 
         with gr.Tab("Batch"):
-            gr.Markdown("Runs step 1 and then any step 2 effects that are turned on, "
-                        "with the settings above.")
+            gr.Markdown("Runs step 1, then any step 2 effects that are turned on, then "
+                        "step 3 voice tone if any control is set, with the settings above.")
             files = gr.File(file_count="multiple", type="filepath",
                             label="Audio or video files")
             bbtn = gr.Button("Process all", variant="primary")

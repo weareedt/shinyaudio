@@ -31,6 +31,8 @@ Please cite the original papers when you publish results made with these models:
 | Package | License |
 |---|---|
 | `clearvoice` (ClearerVoice-Studio) | Apache-2.0 |
+| `python-stretch` (Signalsmith Stretch wrapper) | MIT |
+| `pyloudnorm` | MIT |
 | `inworld-voice-isolation` | Apache-2.0 |
 | `deepfilternet` | MIT or Apache-2.0 |
 | `gradio` | Apache-2.0 |

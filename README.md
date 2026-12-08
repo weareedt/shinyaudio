@@ -54,21 +54,36 @@ recordings. Your own audio is kept below the point where its content stops; only
 missing highs are added. Full-band audio is left as is. One-off download: about 440 MB.
 Not included: Resemble Enhance (needs an old PyTorch 2.1 that conflicts with the others).
 
-## How it works: two steps
+## How it works: three steps
 1. **AI denoise**: pick a model, click **1 · AI denoise**. Listen to the result and to
    "what the AI removed". Often this is all you need.
 2. **Extra cleanup** (optional, no AI): turn on breaths / mouth clicks / de-ess and click
    **2 · Apply extra cleanup**. It runs on the step 1 result, without running the AI again,
    so you can try different settings quickly and compare.
    **Only need the cleanup?** Skip step 1 and click step 2 directly: it runs on the original.
+3. **Voice tone** (optional, no AI): pitch, bass / warmth / presence / air, softness and
+   loudness. Click **3 · Apply voice tone**: it runs on the newest result (step 2, else
+   step 1, else the original), so you can try settings quickly.
 
 Files: step 1 saves `*_denoised` and `*_denoised_removed`; step 2 saves `*_clean` and
-`*_cleanup_removed`.
+`*_cleanup_removed`; step 3 saves `*_tone`.
+
+## Voice tone (step 3) - `fx.py`
+In this order: pitch -> EQ -> softness -> loudness.
+- **Pitch**: -4 to +4 semitones (Signalsmith Stretch), with the voice's own spectral envelope
+  put back afterwards so it doesn't sound like a chipmunk or a giant. ±2 stays natural.
+- **Bass** (low shelf 120 Hz), **Warmth** (300 Hz; minus = less boxy), **Presence**
+  (3.5 kHz; clarity), **Air** (high shelf 10 kHz; sparkle).
+- **Softness**: turns down 2-6 kHz only in moments that are harsher than the recording's own
+  usual balance (up to 10 dB), plus a gentle 2 dB dip. Takes the edge off shouty parts.
+- **Loudness**: -16 LUFS (podcasts), -14 (YouTube, Spotify), -19, -23 (broadcast), with a
+  peak limiter at -1 dB. When on, it replaces the -1 dB peak normalise for this step.
 
 ## Controls
 - **Strength**: 100 = fully cleaned, 85-95 often sounds more natural
 - **What ... removed**: listen to these to check nothing is eating your voice
-- **Batch** tab: many files at once; runs step 1, then whichever step 2 effects are on.
+- **Batch** tab: many files at once; runs step 1, then whichever step 2 effects are on, then
+  step 3 if any voice tone control is set.
   Pick model **None** to run only the cleanup.
 
 ## Extra cleanup (no AI model, fast on CPU) - `fx.py`

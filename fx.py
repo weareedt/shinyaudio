@@ -2,7 +2,10 @@
 Speech cleanup effects (pure DSP, no AI model needed):
   - declick(): removes mouth clicks / lip smacks (short high-frequency spikes)
   - deess():   tames harsh "s" / "sh" sounds (dynamic reduction of 4.5-10 kHz)
-Both work on mono float32 numpy audio.
+  - debreath(): turns down breaths between phrases
+  - voice_tone(): pitch, bass / warmth / presence / air EQ, softness
+  - loudness(): LUFS normalisation with a peak limiter
+All work on mono float32 numpy audio.
 """
 import numpy as np
 from scipy import signal
@@ -312,3 +315,181 @@ def debreath(y: np.ndarray, sr: int, reduce_db: float = 20.0,
     mask = uniform_filter1d(mask, fade)
     gain = 1 - mask * (1 - 10 ** (-reduce_db / 20))
     return (y * gain).astype(np.float32), count
+
+
+# --------------------------------------------------------------------------
+# Voice tone (step 3): EQ, softness, pitch, loudness
+# --------------------------------------------------------------------------
+def _biquad(kind, f0, gain_db, q, sr):
+    """RBJ audio-EQ-cookbook biquad as an SOS row."""
+    A = 10 ** (gain_db / 40)
+    w = 2 * np.pi * f0 / sr
+    cw, sw = np.cos(w), np.sin(w)
+    if kind == "peak":
+        al = sw / (2 * q)
+        b = [1 + al * A, -2 * cw, 1 - al * A]
+        a = [1 + al / A, -2 * cw, 1 - al / A]
+    else:  # shelves, slope S = 1
+        al = sw / 2 * np.sqrt(2)
+        k = 2 * np.sqrt(A) * al
+        if kind == "low":
+            b = [A * ((A + 1) - (A - 1) * cw + k), 2 * A * ((A - 1) - (A + 1) * cw),
+                 A * ((A + 1) - (A - 1) * cw - k)]
+            a = [(A + 1) + (A - 1) * cw + k, -2 * ((A - 1) + (A + 1) * cw),
+                 (A + 1) + (A - 1) * cw - k]
+        else:
+            b = [A * ((A + 1) + (A - 1) * cw + k), -2 * A * ((A - 1) + (A + 1) * cw),
+                 A * ((A + 1) + (A - 1) * cw - k)]
+            a = [(A + 1) - (A - 1) * cw + k, 2 * ((A - 1) - (A + 1) * cw),
+                 (A + 1) - (A - 1) * cw - k]
+    b, a = np.array(b) / a[0], np.array(a) / a[0]
+    return np.concatenate([b, a])
+
+
+def tone_eq(y: np.ndarray, sr: int, bass_db=0.0, warmth_db=0.0,
+            presence_db=0.0, air_db=0.0) -> np.ndarray:
+    """Four broad tone controls (dB, +/-):
+    bass      low shelf at 120 Hz  (body, chest)
+    warmth    bell at 300 Hz       (fullness; minus = less boxy / muddy)
+    presence  bell at 3.5 kHz      (clarity, forwardness; minus = more distant)
+    air       high shelf at 10 kHz (sparkle, breathiness)"""
+    rows = []
+    if bass_db:
+        rows.append(_biquad("low", 120, bass_db, 0, sr))
+    if warmth_db:
+        rows.append(_biquad("peak", 300, warmth_db, 0.8, sr))
+    if presence_db:
+        rows.append(_biquad("peak", 3500, presence_db, 0.9, sr))
+    if air_db:
+        rows.append(_biquad("high", 10000, air_db, 0, sr))
+    if not rows:
+        return y
+    return signal.sosfilt(np.array(rows), y).astype(np.float32)
+
+
+def soften(y: np.ndarray, sr: int, amount: float = 50.0) -> np.ndarray:
+    """Take the edge off harsh, shouty parts (2-6 kHz).
+
+    Per ~20 ms frame the 2-6 kHz band is compared with the voice body
+    (150 Hz-2 kHz). Frames that are harsher than this recording's own typical
+    balance get that band turned down (up to 10 dB at 100), plus a gentle
+    fixed dip of up to 2 dB. Normal speech passes almost unchanged."""
+    if amount <= 0:
+        return y
+    a = amount / 100.0
+    nper = 2048 if sr >= 32000 else 1024
+    f, t, Z = signal.stft(y, fs=sr, nperseg=nper, noverlap=nper * 3 // 4)
+    P = np.abs(Z) ** 2
+    band = (f >= 2000) & (f <= 6000)
+    body = (f >= 150) & (f < 2000)
+    e_band = P[band].sum(0) + 1e-12
+    e_body = P[body].sum(0) + 1e-12
+    ratio = 10 * np.log10(e_band / e_body)
+    level = 10 * np.log10(e_band + e_body)
+    active = level > np.max(level) - 40
+    if not active.any():
+        return y
+    typical = np.median(ratio[active])
+    # reduce what is harsher than typical, 1 dB per dB over (+2 dB grace)
+    red = np.clip(ratio - typical - 2.0, 0, None) * active
+    red = np.minimum(red, 10.0) * a + 2.0 * a * active
+    # smooth: 10 ms attack, 80 ms release
+    hop_s = (nper // 4) / sr
+    att, rel = np.exp(-hop_s / 0.010), np.exp(-hop_s / 0.080)
+    sm = np.empty_like(red)
+    prev = 0.0
+    for i, r in enumerate(red):
+        c = att if r > prev else rel
+        prev = c * prev + (1 - c) * r
+        sm[i] = prev
+    # soft-edged band weight peaking at 2.5-5 kHz
+    w = np.clip((f - 1500) / 1000, 0, 1) * np.clip((7500 - f) / 2500, 0, 1)
+    gain = 10 ** (-(w[:, None] * sm[None, :]) / 20)
+    _, out = signal.istft(Z * gain, fs=sr, nperseg=nper, noverlap=nper * 3 // 4)
+    out = out[: len(y)]
+    if len(out) < len(y):
+        out = np.pad(out, (0, len(y) - len(out)))
+    return out.astype(np.float32)
+
+
+def _envelope_db(Z, width):
+    """Spectral envelope per frame in dB: energy smoothed over `width` bins
+    (wider than the harmonic spacing, so it follows the formants, not the
+    individual harmonics)."""
+    from scipy.ndimage import uniform_filter1d
+    return 10 * np.log10(uniform_filter1d(np.abs(Z) ** 2, width, axis=0) + 1e-12)
+
+
+def pitch_shift(y: np.ndarray, sr: int, semitones: float = 0.0) -> np.ndarray:
+    """Raise / lower the voice's pitch while keeping its natural tone.
+
+    Signalsmith Stretch moves the pitch; that also moves the formants (the
+    resonances that make a voice sound like itself), which gives the
+    "chipmunk" / "giant" effect. So afterwards each frame's spectral envelope
+    is put back to the original's."""
+    if abs(semitones) < 0.01:
+        return y
+    import python_stretch as ps
+    st = ps.Signalsmith.Stretch()
+    st.preset(1, sr)
+    st.setTransposeSemitones(float(semitones))
+    # the wrapper already compensates its latency; pad so the tail is flushed
+    lat = st.inputLatency() + st.outputLatency()
+    x = np.concatenate([y, np.zeros(lat, dtype=np.float32)])[None, :]
+    sh = st.process(np.ascontiguousarray(x, dtype=np.float32))[0][: len(y)]
+
+    nper = 2048 if sr >= 32000 else 1024
+    kw = dict(fs=sr, nperseg=nper, noverlap=nper * 3 // 4)
+    _, _, Zo = signal.stft(y, **kw)
+    _, _, Zs = signal.stft(sh, **kw)
+    n = min(Zo.shape[1], Zs.shape[1])
+    Zo, Zs = Zo[:, :n], Zs[:, :n]
+    width = max(5, int(round(350 / (sr / nper))))      # ~350 Hz
+    corr_db = np.clip(_envelope_db(Zo, width) - _envelope_db(Zs, width), -12, 12)
+    _, out = signal.istft(Zs * 10 ** (corr_db / 20), **kw)
+    out = out[: len(y)]
+    if len(out) < len(y):
+        out = np.pad(out, (0, len(y) - len(out)))
+    return out.astype(np.float32)
+
+
+def _limit(y, sr, ceiling_db=-1.0):
+    """Simple look-ahead peak limiter: never above the ceiling."""
+    thr = 10 ** (ceiling_db / 20)
+    peak = np.abs(y)
+    if peak.max() <= thr:
+        return y
+    look = int(0.005 * sr)
+    need = np.minimum(1.0, thr / np.maximum(peak, 1e-9))
+    # look ahead: start turning down 5 ms before a peak
+    from scipy.ndimage import minimum_filter1d
+    g = minimum_filter1d(need, 2 * look + 1)
+    # smooth release (~80 ms) while never going above the needed gain
+    rel = np.exp(-1 / (0.080 * sr))
+    g = signal.lfilter([1 - rel], [1, -rel], g - 1) + 1
+    g = np.minimum(g, minimum_filter1d(need, 2 * look + 1))
+    g = uniform_filter1d(g, look)          # short attack ramp
+    out = y * np.minimum(g, 1.0)
+    return np.clip(out, -thr, thr).astype(np.float32)
+
+
+def loudness(y: np.ndarray, sr: int, target_lufs: float = -16.0,
+             ceiling_db: float = -1.0) -> tuple[np.ndarray, float]:
+    """Bring integrated loudness to target_lufs (ITU-R BS.1770), with a peak
+    limiter at ceiling_db. Returns (audio, measured LUFS before)."""
+    import pyloudnorm as pyln
+    meter = pyln.Meter(sr)
+    before = float(meter.integrated_loudness(y.astype(np.float64)))
+    if not np.isfinite(before):
+        return y, before
+    out = y * 10 ** ((target_lufs - before) / 20)
+    return _limit(out.astype(np.float32), sr, ceiling_db), before
+
+
+def voice_tone(y: np.ndarray, sr: int, bass_db=0.0, warmth_db=0.0, presence_db=0.0,
+               air_db=0.0, softness=0.0, semitones=0.0):
+    """Step 3 chain (no loudness): pitch -> EQ -> softness."""
+    out = pitch_shift(y, sr, semitones)
+    out = tone_eq(out, sr, bass_db, warmth_db, presence_db, air_db)
+    out = soften(out, sr, softness)
+    return out.astype(np.float32)

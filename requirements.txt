@@ -6,3 +6,5 @@ deepfilternet
 gradio
 soundfile
 librosa
+python-stretch
+pyloudnorm
