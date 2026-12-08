@@ -23,7 +23,9 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
     their surroundings, and duck only the high band there (with short fades),
     so the voice's body underneath is untouched.
 
-    sensitivity 0-100: higher = catches more (quieter) clicks.
+    sensitivity 0-150: higher = catches more (quieter) clicks. 100-150 is an
+    "extra" range for heavy mouth noise: it also reaches quieter clicks and
+    clicks closer to the voice, with more risk of softening a "t" or "k".
     Returns (audio, number_of_clicks_removed).
     """
     if sensitivity <= 0 or y.size < sr // 10:
@@ -48,9 +50,9 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
     before = side_max(hb, 1)      # values from d blocks earlier
     after = side_max(hb, -1)      # values from d blocks later
     neigh = np.maximum(before, after) + 1e-9
-    # threshold: 8x louder than neighbours at sensitivity 0 ... 2x at 100
-    k = 8.0 - 6.0 * (sensitivity / 100.0)
-    floor = 10 ** (-55 / 20)
+    # threshold: 8x louder than neighbours at sensitivity 0 ... 2x at 100,
+    # then on to 1.6x at 150; the level floor drops from -55 to -62 dBFS
+    k, floor = _click_thresholds(sensitivity)
     hit_b = (hb > k * neigh) & (hb > floor)
     hit = np.zeros(len(y), dtype=bool)
     hit[: nb * blk] = np.repeat(hit_b, blk)
@@ -81,6 +83,14 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
     mask = np.clip(mask, 0, 1)
     out = low + high * (1.0 - mask)
     return out.astype(np.float32), n_clicks
+
+
+def _click_thresholds(sensitivity):
+    s = float(np.clip(sensitivity, 0, 150))
+    if s <= 100:
+        return 8.0 - 6.0 * s / 100.0, 10 ** (-55 / 20)
+    x = (s - 100) / 50.0
+    return 2.0 - 0.4 * x, 10 ** ((-55 - 7 * x) / 20)
 
 
 def _voiced_frames(y, sr, thr=0.45):
@@ -131,7 +141,8 @@ def _burst_spikes(y, sr, high, low, hb, blk, sensitivity, floor,
     nb = len(hb)
     ctx = int(ctx_ms)  # blocks are 1 ms
     bg = median_filter(hb, size=2 * ctx + 1, mode="nearest") + 1e-9
-    k2 = 6.0 - 3.0 * (sensitivity / 100.0)          # 6x ... 3x above background
+    s = min(float(sensitivity), 150.0)
+    k2 = 6.0 - 3.0 * s / 100.0 if s <= 100 else 3.0 - 0.7 * (s - 100) / 50  # 6x..3x..2.3x
     above = (hb > k2 * bg) & (hb > floor)
 
     # runs of "above": short runs are single spikes. A long run is either

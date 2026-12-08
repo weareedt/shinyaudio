@@ -766,8 +766,9 @@ def build_ui():
                     with gr.Row(equal_height=True):
                         do_declick = gr.Checkbox(value=False, label="Remove mouth clicks",
                                                  container=False, scale=1, min_width=160)
-                        click_sens = gr.Slider(0, 100, value=50, step=1, scale=3,
-                                               label="Click sensitivity (higher = catch more)")
+                        click_sens = gr.Slider(0, 150, value=50, step=1, scale=3,
+                                               label="Click sensitivity (higher = catch more; "
+                                                     "100-150 = extra, may soften a \"t\")")
                     with gr.Row(equal_height=True):
                         do_deess = gr.Checkbox(value=False, label="De-ess (soften S / SH)",
                                                container=False, scale=1, min_width=160)
