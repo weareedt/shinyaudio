@@ -79,6 +79,10 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
     # miss them: voice pulses are as loud as the clicks there)
     vgain, n_voiced = _voiced_clicks(y, sr, high, sensitivity, floor)
     n_clicks += n_voiced
+    # fourth pass: loud clicks / crackle in PAUSES, turned down in full (no
+    # voice to protect there, and loud clicks have low-frequency energy too)
+    pgain, n_pause = _pause_crackle(y, sr, sensitivity)
+    n_clicks += n_pause
     if n_clicks == 0:
         return y, 0
 
@@ -86,7 +90,7 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
     fade = max(1, int(sr * 0.001))
     mask = uniform_filter1d(maximum_filter1d(mask, fade), fade * 2)
     mask = np.clip(mask, 0, 1)
-    out = low + high * (1.0 - mask) * vgain
+    out = (low + high * (1.0 - mask) * vgain) * pgain
     return out.astype(np.float32), n_clicks
 
 
@@ -155,6 +159,92 @@ def _voiced_clicks(y, sr, high, sensitivity, floor, max_ms=3.0):
     gs = np.ones(len(y))
     gs[: nb * blk] = np.repeat(g, blk)
     return uniform_filter1d(gs, 2 * blk).astype(np.float32), n   # ~1 ms fades
+
+
+def _pause_crackle(y, sr, sensitivity, max_event_ms=60):
+    """Loud clicks and crackle while nobody speaks.
+
+    Pause = no voice pitch within a margin (120 ms at sensitivity 0, 80 ms at
+    100, 60 ms at 150, so "t"/"k" releases next to words are safe). There, an
+    event is a group of 1 ms peaks (above 1 kHz) far over the pause's own
+    background (median over +-100 ms), and it must be PEAKY: its loudest peak
+    well above its own median. Smooth hiss-like sounds ("s", "sh", "f",
+    breaths) are not peaky and are left alone. Events are turned down in full
+    to about the background level. Returns (gain, number of events).
+
+    A "t" / "k" / "p" release (with its breathy tail) can also sit in a
+    pause, so an event only counts as mouth noise when every spike in it is
+    SHARP: at most 2.5 ms wide at -12 dB (measured on real clicks: 2-2.5 ms;
+    a consonant burst rings for 3-10 ms and then fades over 50-100 ms)."""
+    from scipy.ndimage import median_filter, binary_dilation
+    ones = np.ones(len(y), dtype=np.float32)
+    s = float(np.clip(sensitivity, 0, 150)) / 100.0
+    per, fhop, foff = _pitch_periods(y, sr)
+    if not len(per):
+        return ones, 0
+    blk = max(1, int(sr * 0.001))
+    nb = len(y) // blk
+    sos = signal.butter(2, 1000, btype="highpass", fs=sr, output="sos")
+    hab = np.abs(signal.sosfiltfilt(sos, y))
+    hpk = hab[: nb * blk].reshape(nb, blk).max(axis=1)
+    hb2 = max(1, blk // 2)                                  # 0.5 ms blocks for widths
+    nb2 = len(y) // hb2
+    h05 = hab[: nb2 * hb2].reshape(nb2, hb2).max(axis=1)
+
+    def sharp(run_a, run_b):
+        """-12 dB width of the run's main peak <= 2.5 ms?"""
+        a2, b2 = run_a * blk // hb2, min(nb2, (run_b * blk) // hb2 + 2)
+        if b2 <= a2:
+            return True
+        i = a2 + int(np.argmax(h05[a2:b2]))
+        thr = h05[i] / 4
+        lo_, hi_ = i, i
+        while lo_ > 0 and h05[lo_ - 1] > thr:
+            lo_ -= 1
+        while hi_ < nb2 - 1 and h05[hi_ + 1] > thr:
+            hi_ += 1
+        return (hi_ - lo_ + 1) * hb2 / sr <= 0.0025
+    pk = np.abs(y[: nb * blk]).reshape(nb, blk).max(axis=1)
+    tb = (np.arange(nb) + 0.5) * blk / sr
+    fi = np.clip(np.round((tb - foff) / fhop).astype(int), 0, len(per) - 1)
+    margin = int(round(120 - 40 * min(s, 1.0) - 20 * max(0.0, s - 1.0)))   # ms = blocks
+    pause = ~binary_dilation(per[fi] > 0, iterations=margin)
+    bg = median_filter(hpk, size=201, mode="nearest") + 1e-9
+    kp = 8.0 - 4.0 * min(s, 1.0) - 1.0 * max(0.0, s - 1.0)                  # 8x .. 4x .. 3x
+    spike = pause & (hpk > kp * bg) & (hpk > 10 ** (-60 / 20))
+    idx = np.flatnonzero(spike)
+    if not len(idx):
+        return ones, 0
+    groups = np.split(idx, np.flatnonzero(np.diff(idx) > 20) + 1)   # within 20 ms = one event
+    g = np.ones(nb)
+    n = 0
+    for grp in groups:
+        a, b = max(0, grp[0] - 2), min(nb, grp[-1] + 4)
+        if b - a > max_event_ms:
+            continue
+        seg = hpk[a:b]
+        # every distinct spike (6 dB above the dip next to it) must be sharp
+        ldb = 20 * np.log10(np.concatenate(([seg.min()], seg, [seg.min()])) + 1e-9)
+        pks, _ = signal.find_peaks(ldb, prominence=6.0,
+                                   height=20 * np.log10(kp * np.median(bg[a:b])))
+        pks = pks - 1
+        if not len(pks) or not all(sharp(a + q, a + q + 1) for q in pks):
+            continue                                      # ringing burst: a consonant
+        # nothing loud may follow right after (a consonant's breathy tail)
+        tail = hpk[b:min(nb, b + 15)]
+        if len(tail) and tail.max() > 0.25 * seg.max():
+            continue
+        ref = 1.5 * np.median(bg[a:b])                    # target: background level
+        gg = np.clip(ref / np.maximum(pk[a:b], 1e-9), 0.01, 1.0)
+        g[a:b] = np.minimum(g[a:b], np.where(pause[a:b], gg, 1.0))   # pause part only
+        n += 1
+    if n == 0:
+        return ones, 0
+    from scipy.ndimage import minimum_filter1d
+    g = minimum_filter1d(g, 3)                            # cover the edges
+    gs = np.ones(len(y))
+    gs[: nb * blk] = np.repeat(g, blk)
+    return uniform_filter1d(gs, 2 * blk).astype(np.float32), n   # ~2 ms fades
 
 
 def _click_thresholds(sensitivity):
