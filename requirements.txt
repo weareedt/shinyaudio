@@ -1,0 +1,8 @@
+# torch / torchaudio / torchvision are installed first by setup.bat (GPU or CPU build)
+numpy<2
+clearvoice
+inworld-voice-isolation
+deepfilternet
+gradio
+soundfile
+librosa

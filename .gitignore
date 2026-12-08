@@ -1,0 +1,38 @@
+# Python environment (created by setup.bat / setup.command)
+env/
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Model weights: downloaded automatically on first use, never committed
+checkpoints/
+pretrained_models/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+
+# Results
+outputs/
+
+# Gradio
+.gradio/
+flagged/
+gradio_cached_examples/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Internal project notes (kept local)
+CLAUDE.md

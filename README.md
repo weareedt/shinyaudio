@@ -1,0 +1,64 @@
+# ShinyAudio - AI speech denoise (Gradio)
+
+## Setup (Windows, one time)
+Double-click **setup.bat**. It:
+1. installs `uv` if missing (it also downloads Python 3.11 for you)
+2. creates `.\env`
+3. installs PyTorch (CUDA build if an NVIDIA GPU is found, otherwise CPU)
+4. installs the app packages
+
+Optional: `winget install Gyan.FFmpeg` for M4A / video input.
+
+## Setup (macOS, one time) - untested
+These scripts have not been tested on a real Mac yet. If you try them, please open an
+issue with your result (working or not) and your Mac model.
+
+1. In Terminal, run once inside this folder: `chmod +x *.command`
+   (or right-click `setup.command` -> Open, the first time, to get past Gatekeeper)
+2. Double-click **setup.command**. Apple silicon (M1-M4) gets PyTorch with Apple GPU (MPS) support.
+   Intel Macs get the last supported PyTorch (2.2.2), CPU only - it works but is slow.
+3. Optional: `brew install ffmpeg` for M4A / video input.
+
+Then double-click **run.command** (or `./run.command --share`).
+
+## Run
+Windows: double-click **run.bat**. Mac: **run.command**. The browser opens at http://127.0.0.1:7860.
+- `run.bat --share` gives a temporary public link
+- `run.bat --lan` opens it to other devices on your Wi-Fi
+
+Results are saved in `.\outputs` (`*_clean` and `*_removed`).
+
+## Models
+| Model | Rate | Best for |
+|---|---|---|
+| MossFormer2 (ClearerVoice) | 48k | default, all-round |
+| Inworld Voice Isolator | 48k | most natural, keeps breaths/timbre (newest, Nov 2026) |
+| Inworld Voice Isolator realtime | 48k | same model family, streaming variant (slightly lower quality) |
+| DeepFilterNet3 | 48k | very fast, light, good on CPU / laptops; gentler |
+| MossFormerGAN (ClearerVoice) | 16k | very heavy noise; output is duller (no highs above 8 kHz) |
+| FRCRN (ClearerVoice) | 16k | classic, gentle; also 16k |
+| None | - | only run breath / click / de-ess |
+
+Weights download on first use of each model (Hugging Face / GitHub).
+Not included: Resemble Enhance (needs an old PyTorch 2.1 that conflicts with the others).
+
+## Controls
+- **Strength**: 100 = fully cleaned, 85-95 often sounds more natural
+- **What was removed**: listen to this to check the model isn't eating your voice
+- **Batch** tab: many files at once
+
+## Extra cleanup (no AI model, fast on CPU) - `fx.py`
+Runs after the denoise, in this order: denoise -> breaths -> de-click -> de-ess -> normalize.
+- **Reduce breaths**: lowers unvoiced, non-sibilant sounds lasting 0.18-1.2 s between phrases
+  ("h", "f", "s" are too short/bright and are kept). 20 dB = natural, 40 = removed.
+  Tip: Inworld keeps breaths on purpose; MossFormer already lowers some.
+- **Remove mouth clicks**: finds short, isolated high-frequency spikes (< 6 ms) and ducks
+  only the >2.5 kHz part there, so the voice underneath stays. The status line shows how many
+  were removed. Raise sensitivity if some remain; lower it if "t"/"k" sounds get dull.
+- **De-ess**: turns down 4.5-10 kHz only while an "s"/"sh" dominates. 50 = up to 9 dB.
+  Go higher for harsh mics; if the voice starts to lisp, go lower.
+- Pick model **None** to run only de-click / de-ess on audio that is already clean.
+
+## License
+ShinyAudio's code is MIT-licensed (see `LICENSE`). The AI models and Python packages it
+uses have their own licenses and credits: see `THIRD_PARTY_NOTICES.md`.
