@@ -59,8 +59,10 @@ Runs after the denoise, in this order: denoise -> breaths -> de-click -> de-ess 
 - **Reduce breaths**: lowers unvoiced, non-sibilant sounds lasting 0.18-1.2 s between phrases
   ("h", "f", "s" are too short/bright and are kept). 20 dB = natural, 40 = removed.
   Tip: Inworld keeps breaths on purpose; MossFormer already lowers some.
-- **Remove mouth clicks**: finds short, isolated high-frequency spikes (< 6 ms) and ducks
-  only the >2.5 kHz part there, so the voice underneath stays. The status line shows how many
+- **Remove mouth clicks**: finds short high-frequency spikes (< 6 ms) and ducks only the
+  >2.5 kHz part there, so the voice underneath stays. Also catches bursts of clicks (wet
+  mouth / saliva crackle) in pauses and unvoiced moments; "s", "t"/"k" releases and the
+  voice itself are left alone. The status line shows how many
   were removed. Raise sensitivity if some remain; lower it if "t"/"k" sounds get dull.
 - **De-ess**: turns down 4.5-10 kHz only while an "s"/"sh" dominates. 50 = up to 9 dB.
   Go higher for harsh mics; if the voice starts to lisp, go lower.

@@ -62,6 +62,13 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
         if e - s <= max_len:
             mask[max(0, s - pad): min(len(y), e + pad)] = 1.0
             n_clicks += 1
+
+    # second pass: BURSTS of clicks (wet mouth crackle) that hide each other
+    # from the isolation test above
+    for bs, be, n in _burst_spikes(y, sr, high, low, hb, blk, sensitivity, floor):
+        s, e = bs * blk, be * blk
+        mask[max(0, s - pad): min(len(y), e + pad)] = 1.0
+        n_clicks += n
     if n_clicks == 0:
         return y, 0
 
@@ -71,6 +78,115 @@ def declick(y: np.ndarray, sr: int, sensitivity: float = 50.0) -> tuple[np.ndarr
     mask = np.clip(mask, 0, 1)
     out = low + high * (1.0 - mask)
     return out.astype(np.float32), n_clicks
+
+
+def _voiced_frames(y, sr, thr=0.45):
+    """Per 10 ms frame: is there a voice pitch (60-400 Hz)? Analysis at 16 kHz,
+    40 ms frames, autocorrelation divided by the window's own autocorrelation
+    (Boersma), so low voices (~100 Hz) score as high as high ones. Dilated by
+    one frame (+-10 ms margin). Returns (voiced, ds, frame, hop)."""
+    ds = max(1, sr // 16000)
+    a = signal.resample_poly(y, 1, ds) if ds > 1 else y
+    asr = sr // ds
+    frame, hop = int(asr * 0.040), int(asr * 0.010)
+    if len(a) <= frame:
+        return np.zeros(0, bool), ds, frame, hop
+    n = 1 + (len(a) - frame) // hop
+    idx = np.arange(frame)[None, :] + hop * np.arange(n)[:, None]
+    w = np.hanning(frame)
+    F = a[idx] - a[idx].mean(axis=1, keepdims=True)
+    F = F * w[None, :]
+    nfft = 2 * frame
+    ac = np.fft.irfft(np.abs(np.fft.rfft(F, nfft, axis=1)) ** 2, axis=1)[:, :frame]
+    acw = np.fft.irfft(np.abs(np.fft.rfft(w, nfft)) ** 2)[:frame]
+    ac = (ac / (ac[:, :1] + 1e-12)) / (acw / acw[0] + 1e-12)
+    lo, hi = int(asr / 400), min(int(asr / 60), frame // 2)
+    voc = ac[:, lo:hi].max(axis=1)
+    rms_db = 10 * np.log10(np.mean(F ** 2, axis=1) + 1e-12)
+    voiced = (voc > thr) & (rms_db > rms_db.max() - 50)
+    voiced = maximum_filter1d(voiced.astype(np.int8), 3).astype(bool)
+    return voiced, ds, frame, hop
+
+
+def _burst_spikes(y, sr, high, low, hb, blk, sensitivity, floor,
+                  ctx_ms=40, max_gap_ms=15, max_run_ms=3, max_span_ms=150,
+                  tail_ms=6):
+    """Clicks that come in bursts (saliva crackle): list of
+    (start_block, end_block, n_clicks) stretches to duck (1 ms blocks).
+
+    A burst spike is a short high-band peak far above the local MEDIAN (a few
+    clicks don't raise a median, so neighbouring clicks no longer mask each
+    other). Only kept when:
+      - 2+ spikes lie within max_gap_ms of each other (a burst),
+      - it is in an unvoiced stretch (pause / between words),
+      - no sustained loud high band touches the burst (a consonant release or
+        "s" is a long run, not separate spikes),
+      - the low band (< 2.5 kHz) is not much louder than the high band at that
+        moment (that is a voice pulse, e.g. vocal fry, not a click).
+    """
+    from scipy.ndimage import median_filter
+    nb = len(hb)
+    ctx = int(ctx_ms)  # blocks are 1 ms
+    bg = median_filter(hb, size=2 * ctx + 1, mode="nearest") + 1e-9
+    k2 = 6.0 - 3.0 * (sensitivity / 100.0)          # 6x ... 3x above background
+    above = (hb > k2 * bg) & (hb > floor)
+
+    # runs of "above": short runs are single spikes. A long run is either
+    # consonant noise ("s", "t" aspiration: FLAT, peaks only a few dB over the
+    # run's median) or crackle (clicks ringing into each other: PEAKY, clicks
+    # stand 8+ dB over the run's median, with dips between them).
+    d = np.diff(np.concatenate(([0], above.astype(np.int8), [0])))
+    starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+    if len(starts) == 0:
+        return []
+    long_run = np.zeros(nb, dtype=bool)
+    loc_max = (hb >= maximum_filter1d(hb, 5))       # peak over +-2 ms
+    spikes, run_of = [], {}
+    for s, e in zip(starts, ends):
+        if e - s <= max_run_ms:
+            b = s + int(np.argmax(hb[s:e]))
+            spikes.append(b); run_of[b] = (s, e)
+            continue
+        seg = hb[s:e]
+        med = np.median(seg)
+        pk = np.flatnonzero(loc_max[s:e] & (seg > 2.5 * med)) + s
+        # flat run = consonant noise; a run that goes on well after its last
+        # peak is a plosive release + aspiration ("t", "k", "p")
+        if len(pk) == 0 or e - pk[-1] > tail_ms:
+            long_run[s:e] = True
+            continue
+        spikes.extend(pk.tolist())
+        run_of.update({int(b): (s, e) for b in pk})
+    if len(spikes) < 2:
+        return []
+    spikes = np.array(spikes)
+
+    # a click is treble-heavy; a voice pulse (e.g. vocal fry) is mostly low band
+    lb = np.abs(low[: nb * blk]).reshape(nb, blk).max(axis=1)
+    ok = lb[spikes] < 2.0 * hb[spikes]
+
+    # unvoiced only
+    voiced_f, ds, frame, hop = _voiced_frames(y, sr)
+    if len(voiced_f):
+        fi = np.clip((spikes * blk / ds - frame // 2) // hop, 0, len(voiced_f) - 1).astype(int)
+        ok &= ~voiced_f[fi]
+    spikes = spikes[ok]
+    if len(spikes) < 2:
+        return []
+
+    # group into bursts; keep bursts of 2+ spikes, not touching consonant noise
+    margin = 5
+    out = []
+    groups = np.split(spikes, np.flatnonzero(np.diff(spikes) > max_gap_ms) + 1)
+    for g in groups:
+        if len(g) < 2 or g[-1] - g[0] > max_span_ms:
+            continue
+        if long_run[max(0, g[0] - margin): g[-1] + margin + 1].any():
+            continue
+        # duck the whole stretch of the runs holding the clicks: it is unvoiced
+        # and not a consonant, so between clicks there are only click tails
+        out.append((min(run_of[b][0] for b in g), max(run_of[b][1] for b in g), len(g)))
+    return out
 
 
 # --------------------------------------------------------------------------
