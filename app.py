@@ -140,11 +140,26 @@ def _keep_only(key):
         free_gpu_memory()
 
 
+def _fetch_clearvoice(cv_name):
+    """Download a ClearVoice model ourselves, before ClearVoice would, so the
+    training-only files are skipped: MossFormer2_SR_48K's 1.7 GB 'do_*' file
+    and MossFormerGAN's discriminator ('*.disc.pt'). ClearVoice looks in
+    checkpoints/<name> (relative to the working dir) and only downloads when
+    'last_best_checkpoint' is missing there."""
+    target = Path("checkpoints") / cv_name
+    if (target / "last_best_checkpoint").is_file():
+        return
+    from huggingface_hub import snapshot_download
+    snapshot_download(repo_id=f"alibabasglab/{cv_name}", local_dir=str(target),
+                      ignore_patterns=["do_*", "*.disc.pt"])
+
+
 def _get_clearvoice(model_name):
     _keep_only(model_name)
     if model_name not in _cache:
         from clearvoice import ClearVoice
         cv_name, _ = CLEARVOICE[model_name]
+        _fetch_clearvoice(cv_name)
         _cache[model_name] = ClearVoice(task="speech_enhancement", model_names=[cv_name])
     return _cache[model_name]
 
@@ -153,6 +168,7 @@ def _get_sr():
     _keep_only(SR_KEY)
     if SR_KEY not in _cache:
         from clearvoice import ClearVoice
+        _fetch_clearvoice(SR_KEY)
         _cache[SR_KEY] = ClearVoice(task="speech_super_resolution", model_names=[SR_KEY])
     return _cache[SR_KEY]
 
@@ -719,6 +735,22 @@ def build_ui():
     return demo
 
 
+def _quiet_disconnect_errors():
+    """Hide the long, harmless 'h11 LocalProtocolError: Too much data for
+    declared Content-Length' tracebacks. They come from the web server when a
+    file's size no longer matches what was announced for a request (e.g. the
+    browser reloads or re-fetches a player file mid-transfer); the page just
+    asks again and nothing is lost. Other errors are still shown."""
+    import logging
+
+    class _Filter(logging.Filter):
+        def filter(self, record):
+            exc = record.exc_info[1] if record.exc_info else None
+            return not (exc is not None and type(exc).__name__ == "LocalProtocolError")
+
+    logging.getLogger("uvicorn.error").addFilter(_Filter())
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
@@ -727,6 +759,7 @@ if __name__ == "__main__":
     ap.add_argument("--lan", action="store_true", help="allow other devices on your network")
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
+    _quiet_disconnect_errors()
     build_ui().queue().launch(
         server_name="0.0.0.0" if a.lan else "127.0.0.1",
         server_port=a.port, share=a.share, inbrowser=not a.no_browser)
